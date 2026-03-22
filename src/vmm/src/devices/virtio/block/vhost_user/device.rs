@@ -84,6 +84,7 @@ impl TryFrom<&BlockDeviceConfig> for VhostUserBlockConfig {
             image_format: None,
             blk_size: None,
             topology: None,
+            direct: None,
         } = value
         {
             Ok(Self {
@@ -461,6 +462,7 @@ mod tests {
             image_format: None,
             blk_size: None,
             topology: None,
+            direct: None,
 
             socket: Some("sock".to_string()),
         };
@@ -505,6 +507,7 @@ mod tests {
             image_format: None,
             blk_size: None,
             topology: None,
+            direct: None,
 
             socket: None,
         };
@@ -526,6 +529,7 @@ mod tests {
             image_format: None,
             blk_size: None,
             topology: None,
+            direct: None,
 
             socket: Some("sock".to_string()),
         };

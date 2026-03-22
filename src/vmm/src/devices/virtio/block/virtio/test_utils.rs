@@ -68,6 +68,7 @@ static NEXT_DRIVE_ID: AtomicU64 = AtomicU64::new(0);
 /// Create the default Block config, read-write and non-root, using file at the specified path.
 pub fn default_config(path: String, file_engine_type: FileEngineType) -> VirtioBlockConfig {
     VirtioBlockConfig {
+        direct: false,
         drive_id: format!("test{}", NEXT_DRIVE_ID.fetch_add(1, Ordering::Relaxed)),
         path_on_host: path,
         is_root_device: false,
