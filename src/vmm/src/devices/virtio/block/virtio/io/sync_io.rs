@@ -24,11 +24,16 @@ pub enum SyncIoError {
     SyncAll(std::io::Error),
     /// Transfer: {0}
     Transfer(GuestMemoryError),
+    /// BounceBuffer: {0}
+    BounceBuffer(std::io::Error),
+    /// BounceBufferAlloc: failed to allocate aligned bounce buffer
+    BounceBufferAlloc,
 }
 
 #[derive(Debug)]
 pub struct SyncFileEngine {
     file: File,
+    direct: bool,
 }
 
 // SAFETY: `File` is send and ultimately a POD.
@@ -153,17 +158,23 @@ impl WriteVolatile for FileAt<'_> {
 }
 
 impl SyncFileEngine {
-    pub fn from_file(file: File) -> SyncFileEngine {
-        SyncFileEngine { file }
+    pub fn from_file(file: File, direct: bool) -> SyncFileEngine {
+        SyncFileEngine { file, direct }
     }
 
     pub fn file(&self) -> &File {
         &self.file
     }
 
-    /// Update the backing file of the engine
-    pub fn update_file(&mut self, file: File) {
-        self.file = file
+    /// Update the backing file and direct-IO flag of the engine.
+    pub fn update_file(&mut self, file: File, direct: bool) {
+        self.file = file;
+        self.direct = direct;
+    }
+
+    /// Returns true if the guest memory address requires a bounce buffer for O_DIRECT.
+    fn needs_bounce_buf(&self, addr: GuestAddress) -> bool {
+        self.direct && !(addr.0 as usize).is_multiple_of(DIRECT_IO_ALIGN)
     }
 
     pub fn read(

@@ -75,6 +75,47 @@ pub struct VirtioBlockState {
     num_queues: Option<NonZeroU16>,
     #[serde(default)]
     disk_image_format: DiskImageFormat,
+    /// Whether O_DIRECT was used to open the backing file.
+    /// Uses serde default (false) for backward compatibility with older snapshots.
+    #[serde(default)]
+    direct: bool,
+}
+
+/// v9/v1000 wire layout.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LegacyBlockState {
+    id: String,
+    partuuid: Option<String>,
+    cache_type: CacheType,
+    root_device: bool,
+    disk_path: String,
+    pub virtio_state: VirtioDeviceState,
+    rate_limiter_state: RateLimiterState,
+    file_engine_type: FileEngineTypeState,
+    /// Whether O_DIRECT was used to open the backing file.
+    /// Uses serde default (false) for backward compatibility with older snapshots.
+    #[serde(default)]
+    direct: bool,
+}
+impl From<LegacyBlockState> for VirtioBlockState {
+    fn from(old: LegacyBlockState) -> Self {
+        Self {
+            id: old.id,
+            partuuid: old.partuuid,
+            cache_type: old.cache_type,
+            root_device: old.root_device,
+            disk_path: old.disk_path,
+            virtio_state: old.virtio_state,
+            rate_limiter_state: old.rate_limiter_state,
+            file_engine_type: old.file_engine_type,
+            direct: old.direct,
+            blk_size: 512,
+            topology: Default::default(),
+            discard_sector_alignment: 1,
+            num_queues: None,
+            disk_image_format: DiskImageFormat::Raw,
+        }
+    }
 }
 
 impl Persist<'_> for VirtioBlock {
@@ -112,6 +153,7 @@ impl Persist<'_> for VirtioBlock {
             discard_sector_alignment: self.config_space.discard_sector_alignment,
             num_queues: self.config.num_queues,
             disk_image_format: self.config.image_format,
+            direct: self.config.direct,
         }
     }
 
@@ -143,6 +185,7 @@ impl Persist<'_> for VirtioBlock {
             rate_limiter: rate_limiter_config.into_option(),
             file_engine_type: state.file_engine_type.into(),
             image_format: state.disk_image_format,
+            direct: state.direct,
             blk_size: Some(state.blk_size),
             topology: Some(state.topology),
         };
@@ -167,6 +210,7 @@ impl Persist<'_> for VirtioBlock {
                     is_read_only,
                     state.file_engine_type.into(),
                     state.disk_image_format,
+                    state.direct,
                 )?,
                 is_io_engine_throttled: false,
             });
@@ -238,6 +282,7 @@ mod tests {
             image_format: DiskImageFormat::Raw,
             blk_size: None,
             topology: None,
+            direct: false,
         };
 
         let block = VirtioBlock::new(config).unwrap();
@@ -285,6 +330,7 @@ mod tests {
             image_format: DiskImageFormat::Raw,
             blk_size: None,
             topology: None,
+            direct: false,
         };
 
         let block = VirtioBlock::new(config).unwrap();

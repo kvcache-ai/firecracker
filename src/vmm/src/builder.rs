@@ -1298,6 +1298,7 @@ pub(crate) mod tests {
                 image_format: None,
                 blk_size: None,
                 topology: None,
+                direct: None,
 
                 socket: None,
                 dmb_size_mib: None,
