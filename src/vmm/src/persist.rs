@@ -1122,4 +1122,34 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert!(!files[0].metadata().unwrap().file_type().is_file());
     }
+
+    #[test]
+    fn test_build_uffd_mappings() {
+        use vm_memory::GuestAddress;
+
+        let regions = memory::anonymous(
+            [(GuestAddress(0), 0x10000), (GuestAddress(0x10000), 0x20000)]
+                .iter()
+                .copied(),
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+
+        let mappings = build_uffd_mappings(regions.iter(), HugePageConfig::None);
+
+        assert_eq!(mappings.len(), 2);
+
+        // First region: offset starts at 0.
+        assert_ne!(mappings[0].base_host_virt_addr, 0);
+        assert_eq!(mappings[0].size, 0x10000);
+        assert_eq!(mappings[0].offset, 0);
+        assert_eq!(mappings[0].page_size, 4096);
+
+        // Second region: offset is cumulative (== first region's size).
+        assert_ne!(mappings[1].base_host_virt_addr, 0);
+        assert_eq!(mappings[1].size, 0x20000);
+        assert_eq!(mappings[1].offset, 0x10000);
+        assert_eq!(mappings[1].page_size, 4096);
+    }
 }
