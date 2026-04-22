@@ -7,10 +7,8 @@
 
 use std::ffi::c_void;
 use std::fs::File;
-use std::io;
 use std::io::{Seek, SeekFrom};
-use std::ops::{Deref, Range};
-use std::os::fd::AsRawFd;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
 use bitvec::vec::BitVec;
@@ -58,21 +56,8 @@ pub enum MemoryError {
     MemfdSetLen(std::io::Error),
     /// Total sum of memory regions exceeds largest possible file offset
     OffsetTooLarge,
-    /// Memory region at {0:#x} starts below the end of the previous one at {1:#x}
-    RegionsOutOfOrder(u64, u64),
-    /// Memory region has zero size
-    ZeroSize,
-    /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
-    GuestMemoryTooLarge(usize, usize),
-    /// Memory region has zero slots
-    ZeroSlots,
-    /// Memory region of {region_size} bytes is not evenly divisible into {slot_count} slots
-    Unaligned {
-        /// Region size in bytes.
-        region_size: u64,
-        /// Number of slots declared in the snapshot.
-        slot_count: usize,
-    },
+    /// Memory region is not aligned
+    Unaligned,
     /// Error protecting memory slot: {0}
     Mprotect(std::io::Error),
     /// Error calling madvise: {0}
@@ -1102,13 +1087,32 @@ impl MemfdBacking {
 /// Creates a GuestMemoryMmap given a `file` containing the data
 /// and a `state` containing mapping information.
 pub fn snapshot_file(
-    file: File,
-    regions: &[(GuestAddress, usize)],
+    mut file: File,
+    regions: impl Iterator<Item = (GuestAddress, usize)>,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
 ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
-    memory_regions_from_ranges_file_backed(
-        regions,
+    let regions: Vec<_> = regions.collect();
+    let memory_size = regions
+        .iter()
+        .try_fold(0u64, |acc, (_, size)| acc.checked_add(*size as u64))
+        .ok_or(MemoryError::OffsetTooLarge)?;
+    // Use `lseek(SEEK_END)` rather than `fstat` to determine the backing file size.
+    // For block devices (e.g. ublk, dm-snapshot) `fstat` returns `st_size = 0`,
+    // whereas `lseek(SEEK_END)` returns the actual device capacity. For regular
+    // files both yield the same value, so behaviour is preserved.
+    let file_size = file
+        .seek(SeekFrom::End(0))
+        .map_err(MemoryError::SeekError)?;
+
+    // ensure we do not mmap beyond EOF. The kernel would allow that but a SIGBUS is triggered
+    // on an attempted access to a page of the buffer that lies beyond the end of the mapped file.
+    if memory_size > file_size {
+        return Err(MemoryError::OffsetTooLarge);
+    }
+
+    create(
+        regions.into_iter(),
         libc::MAP_PRIVATE,
         FileOffset::new(file, 0),
         track_dirty_pages,
