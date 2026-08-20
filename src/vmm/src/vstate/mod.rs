@@ -11,6 +11,8 @@ pub mod kvm;
 pub mod memory;
 /// Resolved ranges of guest memory.
 pub mod memory_slice;
+/// Selective guest-memory pre-faulting support.
+pub mod prefault;
 /// Resource manager for devices.
 pub mod resources;
 /// Module with Vcpu implementation.

@@ -29,6 +29,8 @@ use crate::logger::{IncMetric, METRICS, error, info, warn};
 use crate::seccomp::{BpfProgram, BpfProgramRef};
 use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
 use crate::vstate::bus::Bus;
+use crate::vstate::prefault::pre_fault_memory;
+use crate::vstate::prefault::{PreFaultMemoryIoctlError, PreFaultMemoryRange};
 use crate::vstate::vm::KvmVm;
 use crate::{FcExitCode, RECV_TIMEOUT_SEC, VmmError};
 
@@ -53,6 +55,8 @@ pub enum VcpuError {
     UnhandledKvmExit(String),
     /// Failed to run action on vcpu: {0}
     VcpuResponse(KvmVcpuError),
+    /// Failed to pre-fault guest memory: {0}
+    PreFaultMemory(PreFaultMemoryIoctlError),
     /// Cannot spawn a new vCPU thread: {0}
     VcpuSpawn(io::Error),
     /// Vcpu not present in TLS
@@ -315,6 +319,15 @@ impl Vcpu {
                     .expect("vcpu channel unexpectedly closed");
             }
             Ok(VcpuEvent::Finish) => return VcpuRunState::Finished,
+            // Pre-faulting cannot be performed on a running Vcpu.
+            Ok(VcpuEvent::PreFaultMemory(_)) => {
+                self.response_sender
+                    .send(VcpuResponse::NotAllowed(String::from(
+                        "pre-fault memory requires a paused vCPU",
+                    )))
+                    .expect("vcpu channel unexpectedly closed");
+            }
+
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
                 // Move to 'exited' state.
@@ -395,6 +408,22 @@ impl Vcpu {
                 VcpuRunState::Paused
             }
             Ok(VcpuEvent::Finish) => VcpuRunState::Finished,
+            Ok(VcpuEvent::PreFaultMemory(ranges)) => {
+                pre_fault_memory(&self.kvm_vcpu.fd, &ranges)
+                    .map(|()| {
+                        self.response_sender
+                            .send(VcpuResponse::PreFaultMemoryCompleted)
+                            .expect("vcpu channel unexpectedly closed");
+                    })
+                    .unwrap_or_else(|err| {
+                        self.response_sender
+                            .send(VcpuResponse::Error(VcpuError::PreFaultMemory(err)))
+                            .expect("vcpu channel unexpectedly closed");
+                    });
+
+                VcpuRunState::Paused
+            }
+
             // Unhandled exit of the other end.
             Err(_) => {
                 // Move to 'exited' state.
@@ -561,6 +590,8 @@ pub enum VcpuEvent {
     DumpCpuConfig,
     /// Event to restore the guest clock of a paused Vcpu.
     RestoreClock(ClockRestore),
+    /// Event to pre-fault selected memory of a paused Vcpu.
+    PreFaultMemory(Vec<PreFaultMemoryRange>),
 }
 
 /// List of responses that the Vcpu reports.
@@ -581,6 +612,8 @@ pub enum VcpuResponse {
     DumpedCpuConfig(Box<CpuConfiguration>),
     /// Guest clock is restored.
     RestoredClock(ClockRestored),
+    /// Requested memory pre-faulting completed.
+    PreFaultMemoryCompleted,
 }
 
 impl fmt::Debug for VcpuResponse {
@@ -595,6 +628,7 @@ impl fmt::Debug for VcpuResponse {
             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
             RestoredClock(restored) => write!(f, "VcpuResponse::RestoredClock({:?})", restored),
+            PreFaultMemoryCompleted => write!(f, "VcpuResponse::PreFaultMemoryCompleted"),
         }
     }
 }
@@ -876,7 +910,7 @@ pub(crate) mod tests {
             match self {
                 Paused | Resumed | Exited(_) => (),
                 Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
-                RestoredClock(_) => (),
+                RestoredClock(_) | PreFaultMemoryCompleted => (),
             };
             match (self, other) {
                 (Paused, Paused) | (Resumed, Resumed) => true,
@@ -884,6 +918,7 @@ pub(crate) mod tests {
                 (NotAllowed(_), NotAllowed(_))
                 | (SavedState(_), SavedState(_))
                 | (DumpedCpuConfig(_), DumpedCpuConfig(_))
+                | (PreFaultMemoryCompleted, PreFaultMemoryCompleted)
                 | (RestoredClock(_), RestoredClock(_)) => true,
                 (Error(err), Error(other_err)) => {
                     format!("{:?}", err) == format!("{:?}", other_err)
