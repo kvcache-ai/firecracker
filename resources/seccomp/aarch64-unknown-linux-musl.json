@@ -4,6 +4,25 @@
         "filter_action": "allow",
         "filter": [
             {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 44547,
+                        "comment": "KVM_CHECK_EXTENSION"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 236,
+                        "comment": "KVM_CAP_PRE_FAULT_MEMORY"
+                    }
+                ]
+            },
+            {
                 "syscall": "newfstatat",
                 "comment": "Used when creating snapshots in vmm::vstate::vm::snapshot_memory_to_path through std::fs::File::metadata"
             },
@@ -1490,6 +1509,18 @@
         "default_action": "trap",
         "filter_action": "allow",
         "filter": [
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3225464533,
+                        "comment": "KVM_PRE_FAULT_MEMORY"
+                    }
+                ]
+            },
             {
                 "syscall": "exit"
             },
