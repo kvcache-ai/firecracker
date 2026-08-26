@@ -1128,7 +1128,12 @@ mod tests {
         use vm_memory::GuestAddress;
 
         let regions = memory::anonymous(
-            [(GuestAddress(0), 0x10000), (GuestAddress(0x10000), 0x20000)]
+            [
+                (GuestAddress(0), 0x10000),
+                // Model the x86 MMIO hole: snapshot offsets stay contiguous,
+                // while GPAs must retain the physical-address gap.
+                (GuestAddress(0x1_0000_0000), 0x20000),
+            ]
                 .iter()
                 .copied(),
             false,
@@ -1142,12 +1147,15 @@ mod tests {
 
         // First region: offset starts at 0.
         assert_ne!(mappings[0].base_host_virt_addr, 0);
+        assert_eq!(mappings[0].guest_phys_addr, 0);
         assert_eq!(mappings[0].size, 0x10000);
         assert_eq!(mappings[0].offset, 0);
         assert_eq!(mappings[0].page_size, 4096);
 
-        // Second region: offset is cumulative (== first region's size).
+        // The second region's image offset is cumulative, but its GPA preserves
+        // the physical-address gap rather than treating the image as contiguous.
         assert_ne!(mappings[1].base_host_virt_addr, 0);
+        assert_eq!(mappings[1].guest_phys_addr, 0x1_0000_0000);
         assert_eq!(mappings[1].size, 0x20000);
         assert_eq!(mappings[1].offset, 0x10000);
         assert_eq!(mappings[1].page_size, 4096);
