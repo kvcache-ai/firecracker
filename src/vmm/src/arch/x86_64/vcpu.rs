@@ -10,9 +10,11 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use kvm_bindings::{
-    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_REG_GUEST_SSP, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO,
-    Msrs, Xsave, kvm_debugregs, kvm_device_attr, kvm_lapic_state, kvm_mp_state, kvm_regs,
+    CpuId, KVM_MAX_CPUID_ENTRIES, KVM_REG_GUEST_SSP, KVM_STATE_NESTED_FORMAT_SVM,
+    KVM_STATE_NESTED_FORMAT_VMX, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO, Msrs, Xsave,
+    kvm_debugregs, kvm_device_attr, kvm_lapic_state, kvm_mp_state, kvm_nested_state, kvm_regs,
     kvm_sregs, kvm_vcpu_events, kvm_x86_reg_kvm, kvm_xcrs, kvm_xsave, kvm_xsave2,
+    nested::KvmNestedStateBuffer,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
@@ -81,6 +83,10 @@ pub enum KvmVcpuError {
     VcpuGetMsr(u32),
     /// Failed to get KVM vcpu msrs: {0}
     VcpuGetMsrs(kvm_ioctls::Error),
+    /// Failed to check KVM nested-state capability: {0}
+    VcpuCheckNestedState(kvm_ioctls::Error),
+    /// Failed to get KVM vcpu nested state: {0}
+    VcpuGetNestedState(kvm_ioctls::Error),
     /// Failed to get KVM vcpu regs: {0}
     VcpuGetRegs(kvm_ioctls::Error),
     /// Failed to get KVM vcpu sregs: {0}
@@ -111,6 +117,8 @@ pub enum KvmVcpuError {
     VcpuSetMsrs(kvm_ioctls::Error),
     /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
     VcpuSetMsrsIncomplete,
+    /// Failed to set KVM vcpu nested state: {0}
+    VcpuSetNestedState(kvm_ioctls::Error),
     /// Failed to set KVM vcpu regs: {0}
     VcpuSetRegs(kvm_ioctls::Error),
     /// Failed to set KVM vcpu sregs: {0}
@@ -178,6 +186,8 @@ pub struct KvmVcpu {
     ///
     /// Probed at creation, as the seccomp filter of the vCPU thread does not allow the probe.
     tsc_offset_attr: bool,
+    /// Whether KVM supports saving nested state on this VM.
+    nested_state_supported: bool,
 }
 
 /// Vcpu peripherals
@@ -187,6 +197,35 @@ pub struct Peripherals {
     pub pio_bus: Option<Arc<Bus>>,
     /// Mmio bus.
     pub mmio_bus: Option<Arc<Bus>>,
+}
+
+/// Returns whether a buffer filled by `KVM_GET_NESTED_STATE` holds state that
+/// must be restored with `KVM_SET_NESTED_STATE`.
+///
+/// kvm-ioctls' `VcpuFd::nested_state()` reports `None` whenever KVM returns
+/// only the fixed-size header, but the header alone carries meaningful state:
+/// a guest in VMX operation without a currently loaded VMCS reports just
+/// `hdr.vmx.vmxon_pa` there, without inflating `size`. Dropping that state
+/// leaves the restored vCPU out of VMX operation on the host while the guest
+/// kernel still believes VMX is on (that state lives in restored guest
+/// memory), so the guest never re-executes VMXON and its first VMPTRLD faults.
+/// SVM also stores GIF in the header, even outside nested guest mode.
+fn has_nested_state(state: &KvmNestedStateBuffer) -> bool {
+    // Any variable-size data following the header is state (a current
+    // VMCS/VMCB always inflates `size`).
+    if state.size as usize > std::mem::size_of::<kvm_nested_state>() {
+        return true;
+    }
+    // Preserve both GIF values for SVM. The absence of GIF_SET means that
+    // interrupts are disabled, not that there is no state to restore.
+    match u32::from(state.format) {
+        KVM_STATE_NESTED_FORMAT_SVM => true,
+        KVM_STATE_NESTED_FORMAT_VMX => {
+            // SAFETY: the format check selects the valid union member.
+            unsafe { state.hdr.vmx.vmxon_pa != u64::MAX }
+        }
+        _ => false,
+    }
 }
 
 impl KvmVcpu {
@@ -203,6 +242,17 @@ impl KvmVcpu {
             .map_err(KvmVcpuError::VcpuFd)?;
         let tsc_offset_attr = Self::probe_tsc_offset_attr(&kvm_vcpu);
 
+        let nested_state_supported = match vm.fd().check_extension_int(kvm_ioctls::Cap::NestedState)
+        {
+            ..=-1 => {
+                return Err(KvmVcpuError::VcpuCheckNestedState(
+                    vmm_sys_util::errno::Error::last(),
+                ));
+            }
+            0 => false,
+            _ => true,
+        };
+
         Ok(KvmVcpu {
             index,
             fd: kvm_vcpu,
@@ -210,6 +260,7 @@ impl KvmVcpu {
             msrs_to_save: vm.msrs_to_save().to_vec(),
             xsave2_size: vm.xsave2_size(),
             tsc_offset_attr,
+            nested_state_supported,
         })
     }
 
@@ -818,6 +869,15 @@ impl KvmVcpu {
             None
         });
         let cpuid = self.get_cpuid()?;
+        let nested_state = if self.nested_state_supported {
+            let mut state = KvmNestedStateBuffer::empty();
+            self.fd
+                .nested_state(&mut state)
+                .map_err(KvmVcpuError::VcpuGetNestedState)?;
+            has_nested_state(&state).then_some(state)
+        } else {
+            None
+        };
         let saved_msrs = self.get_msr_chunks(self.msrs_to_save.iter().copied())?;
         // While a task runs in user mode, the SSP register is the only copy of its shadow stack
         // pointer: the CPU copies it to IA32_PL3_SSP only when the task enters the kernel.
@@ -847,6 +907,7 @@ impl KvmVcpu {
             xsave,
             tsc_khz,
             guest_ssp,
+            nested_state,
         })
     }
 
@@ -950,6 +1011,11 @@ impl KvmVcpu {
                 self.set_msrs(&msrs)?;
             }
         }
+        if let Some(nested) = &state.nested_state {
+            self.fd
+                .set_nested_state(nested)
+                .map_err(KvmVcpuError::VcpuSetNestedState)?;
+        }
         // After CPUID: KVM only has the register if the guest CPUID has SHSTK.
         if let Some(guest_ssp) = state.guest_ssp {
             self.set_guest_ssp(guest_ssp)
@@ -1031,6 +1097,8 @@ pub struct VcpuState {
     pub tsc_khz: Option<u32>,
     /// Shadow stack pointer, if the guest CPUID has SHSTK.
     pub guest_ssp: Option<u64>,
+    /// Nested guest state.
+    pub nested_state: Option<KvmNestedStateBuffer>,
 }
 
 /// TSC state of a vCPU, as saved in a snapshot.
@@ -1155,6 +1223,7 @@ pub(crate) mod tests {
                 xsave: Xsave::new(0).unwrap(),
                 tsc_khz: Some(0),
                 guest_ssp: None,
+                nested_state: None,
             }
         }
     }
@@ -1765,6 +1834,36 @@ pub(crate) mod tests {
             // overflow
             assert!(vcpu.is_tsc_scaling_required(30_000_000).unwrap());
         }
+    }
+
+    #[test]
+    fn test_has_nested_state_header() {
+        use kvm_bindings::{KVM_STATE_NESTED_FORMAT_SVM, KVM_STATE_NESTED_GIF_SET};
+
+        let mut state = KvmNestedStateBuffer::empty();
+        state.size = std::mem::size_of::<kvm_nested_state>() as u32;
+        state.format = KVM_STATE_NESTED_FORMAT_SVM as u16;
+        for flags in [0, KVM_STATE_NESTED_GIF_SET as u16] {
+            state.flags = flags;
+            assert!(has_nested_state(&state), "SVM GIF must survive snapshots");
+        }
+
+        state.format = KVM_STATE_NESTED_FORMAT_VMX as u16;
+        state.flags = 0;
+        state.hdr.vmx.vmxon_pa = u64::MAX;
+        assert!(!has_nested_state(&state));
+        state.hdr.vmx.vmxon_pa = 0x1000;
+        assert!(has_nested_state(&state));
+        state.hdr.vmx.vmxon_pa = u64::MAX;
+        state.size += 1;
+        assert!(has_nested_state(&state));
+    }
+
+    #[test]
+    fn test_save_state_without_nested_capability() {
+        let (_vm, mut vcpu) = setup_vcpu(0x1000);
+        vcpu.nested_state_supported = false;
+        assert!(vcpu.save_state().unwrap().nested_state.is_none());
     }
 
     #[test]
