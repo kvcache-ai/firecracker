@@ -28,8 +28,13 @@ use crate::vstate::bus::BusDevice;
 /// Received Data Available interrupt - for letting the driver know that
 /// there is some pending data to be processed.
 pub const IER_RDA_BIT: u8 = 0b0000_0001;
-/// Received Data Available interrupt offset
+/// Transmitter Holding Register Empty interrupt - for letting the driver know
+/// that the device is ready to accept more bytes to transmit.
+pub const IER_THR_EMPTY_BIT: u8 = 0b0000_0010;
+/// Interrupt Enable Register offset (holds the RDA/THR empty bits)
 pub const IER_RDA_OFFSET: u8 = 1;
+/// Transmitter Holding Register offset
+pub const THR_OFFSET: u8 = 0;
 
 /// Metrics specific to the UART device.
 #[derive(Debug, Serialize, Default)]

@@ -29,7 +29,9 @@ use crate::devices::legacy::I8042Device;
 #[cfg(target_arch = "aarch64")]
 use crate::devices::legacy::RTCDevice;
 use crate::devices::legacy::serial::SerialOut;
-use crate::devices::legacy::{IER_RDA_BIT, IER_RDA_OFFSET, SerialDevice};
+use crate::devices::legacy::{
+    IER_RDA_BIT, IER_RDA_OFFSET, IER_THR_EMPTY_BIT, SerialDevice, THR_OFFSET,
+};
 use crate::devices::pseudo::BootTimer;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::transport::mmio::{IrqTrigger, MmioTransport};
@@ -303,6 +305,34 @@ impl DeviceManager {
         }
     }
 
+    /// Trigger a (possibly spurious) interrupt to the guest for all activated
+    /// VirtIO devices.
+    pub fn trigger_virtio_interrupts(&self) {
+        info!("Triggering interrupts for VirtIO devices");
+        // Go through MMIO VirtIO devices
+        let _: Result<(), MmioError> =
+            self.mmio_devices
+                .for_each_virtio_mmio_device(|_, _, device| {
+                    let mmio_transport_locked = device.inner.lock().expect("Poisoned lock");
+                    mmio_transport_locked
+                        .device()
+                        .lock()
+                        .expect("Poisoned lock")
+                        .trigger_guest_interrupt();
+                    Ok(())
+                });
+        // Go through PCI VirtIO devices
+        for virtio_pci_device in self.pci_devices.virtio_devices.values() {
+            virtio_pci_device
+                .lock()
+                .expect("Poisoned lock")
+                .virtio_device()
+                .lock()
+                .expect("Poisoned lock")
+                .trigger_guest_interrupt();
+        }
+    }
+
     fn do_mark_virtio_queue_memory_dirty(
         device: Arc<Mutex<dyn VirtioDevice>>,
         mem: &GuestMemoryMmap,
@@ -516,16 +546,16 @@ impl DeviceManager {
         // notified of any bytes that we send to the guest. The clean solution
         // would be to save the whole serial device state when we do the vm
         // serialization. For now we set that bit manually
-
+        //
+        // The same applies to THRI: the guest 8250 driver only writes IER
+        // deltas, so if a snapshot was taken with THRI cached as set while the
+        // restored UART starts with IER=0, TX wedges forever. Enable THRI and
+        // poke THR once to raise a THR empty interrupt and drain guest TX.
         #[cfg(target_arch = "aarch64")]
         {
             if let Some(device) = &self.mmio_devices.serial {
                 let mut device_locked = device.inner.lock().expect("Poisoned lock");
-
-                device_locked
-                    .serial
-                    .write(IER_RDA_OFFSET, IER_RDA_BIT)
-                    .map_err(|_| EmulateSerialInitError(std::io::Error::last_os_error()))?;
+                Self::resync_serial_ier(&mut device_locked)?;
             }
             Ok(())
         }
@@ -537,13 +567,22 @@ impl DeviceManager {
                 .stdio_serial
                 .lock()
                 .expect("Poisoned lock");
-
-            serial
-                .serial
-                .write(IER_RDA_OFFSET, IER_RDA_BIT)
-                .map_err(|_| EmulateSerialInitError(std::io::Error::last_os_error()))?;
-            Ok(())
+            Self::resync_serial_ier(&mut serial)
         }
+    }
+
+    /// Re-enables the UART receive/transmit interrupts and kicks the guest
+    /// driver's TX path. See [`DeviceManager::emulate_serial_init`].
+    fn resync_serial_ier(serial: &mut SerialDevice) -> Result<(), EmulateSerialInitError> {
+        serial
+            .serial
+            .write(IER_RDA_OFFSET, IER_RDA_BIT | IER_THR_EMPTY_BIT)
+            .map_err(|_| EmulateSerialInitError(std::io::Error::last_os_error()))?;
+        // Poking THR raises a THR empty interrupt even if stdout is not writable.
+        if let Err(err) = serial.serial.write(THR_OFFSET, 0x0a) {
+            error!("Failed to kick serial TX after restore: {:?}", err);
+        }
+        Ok(())
     }
 }
 
@@ -583,6 +622,19 @@ pub(crate) mod tests {
             acpi_devices,
             pci_devices,
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_emulate_serial_init() {
+        let device_manager = default_device_manager();
+        device_manager.emulate_serial_init().unwrap();
+        let serial = device_manager
+            .legacy_devices
+            .stdio_serial
+            .lock()
+            .expect("Poisoned lock");
+        assert_eq!(serial.serial.interrupt_evt().read().unwrap(), 1);
     }
 
     #[cfg(target_arch = "aarch64")]

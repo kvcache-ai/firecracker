@@ -211,6 +211,23 @@ pub trait VirtioDevice: AsAny + Send {
         }
     }
 
+    /// Trigger a (possibly spurious) interrupt to the guest for all queues.
+    fn trigger_guest_interrupt(&self) {
+        if self.is_activated() {
+            let queues: Vec<u16> = (0..self.queues().len())
+                .map(|i| u16::try_from(i).expect("queue index fits in u16"))
+                .collect();
+            if let Err(err) = self.interrupt_trigger().trigger_queues(&queues) {
+                error!(
+                    "[{:?}:{}] error triggering guest interrupt: {}",
+                    self.device_type(),
+                    self.id(),
+                    err
+                );
+            }
+        }
+    }
+
     /// Prepare the device for saving its state
     fn prepare_save(&mut self) {}
 }

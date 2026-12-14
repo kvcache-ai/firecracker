@@ -512,6 +512,7 @@ impl Vmm {
     /// Sends a resume command to the vCPUs.
     pub fn resume_vm(&mut self) -> Result<(), VmmError> {
         self.device_manager.kick_virtio_devices();
+        self.device_manager.trigger_virtio_interrupts();
 
         // Send the events.
         self.vcpus_handles
