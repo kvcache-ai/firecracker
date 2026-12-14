@@ -6,8 +6,8 @@
 // found in the THIRD-PARTY file.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,8 +34,8 @@ use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorConfig, MsixVectorGroup};
 use crate::vstate::memory::{
-    DirtyMemoryRanges, GuestMemory, GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion,
-    GuestMemoryState, GuestRegionMmap, GuestRegionMmapExt, MemoryError,
+    DirtyMemoryRange, DirtyMemoryRanges, GuestMemory, GuestMemoryExtension, GuestMemoryMmap,
+    GuestMemoryRegion, GuestMemoryState, GuestRegionMmap, GuestRegionMmapExt, MemoryError,
 };
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
@@ -88,6 +88,8 @@ pub enum VmError {
     InsertRegion(#[from] vm_memory::GuestRegionCollectionError),
     /// Error calling mincore: {0}
     Mincore(vmm_sys_util::errno::Error),
+    /// Error reading /proc/self/pagemap: {0}
+    Pagemap(std::io::Error),
     /// ResourceAllocator error: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
     /// MemoryError error: {0}
@@ -330,15 +332,29 @@ impl Vm {
     ///
     /// Reading KVM's dirty log clears KVM's internal bits. Preserve those bits
     /// in Firecracker's internal bitmap before returning the ranges so a later
-    /// snapshot still sees the pages if the external consumer fails.
+    /// snapshot still sees the pages if the external consumer fails. On
+    /// `MAP_PRIVATE` regions, non-resident and `Private_Clean` file pages are
+    /// filtered out via `/proc/self/pagemap` (see [`filter_dirty_ranges_by_pagemap`]).
     pub fn get_dirty_memory_ranges_preserve(&self) -> Result<DirtyMemoryRanges, VmError> {
         let dirty_bitmap = self.get_dirty_bitmap()?;
         let page_size = get_page_size().map_err(MemoryError::PageSize)?;
         self.guest_memory()
             .store_dirty_bitmap(&dirty_bitmap, page_size);
-        self.guest_memory()
+        let ranges = self
+            .guest_memory()
             .dirty_memory_ranges(&dirty_bitmap, page_size)
-            .map_err(VmError::MemoryError)
+            .map_err(VmError::MemoryError)?;
+
+        if !ranges.ranges.is_empty()
+            && self
+                .guest_memory()
+                .iter()
+                .any(|region| PagemapFilter::for_region(region) != PagemapFilter::Skip)
+        {
+            return filter_dirty_ranges_by_pagemap(self.guest_memory(), ranges);
+        }
+
+        Ok(ranges)
     }
 
     /// Takes a snapshot of the virtual machine running inside the given [`Vmm`] and saves it to
@@ -550,6 +566,182 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
     }
 
     Ok(bitmap)
+}
+
+// Linux `/proc/self/pagemap` entry bits (see Documentation/admin-guide/mm/pagemap.rst).
+const PAGEMAP_PRESENT: u64 = 1 << 63;
+const PAGEMAP_SWAPPED: u64 = 1 << 62;
+const PAGEMAP_FILE: u64 = 1 << 61;
+
+/// How `/proc/self/pagemap` filters dirty pages of a guest memory region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PagemapFilter {
+    /// `MAP_SHARED` mappings (e.g. memfd): do not filter. Swapped-out shmem pages have their
+    /// PTEs cleared and are indistinguishable from never-allocated pages in pagemap, and
+    /// modified pages also have `PAGEMAP_FILE` set.
+    Skip,
+    /// `MAP_PRIVATE` anonymous mappings: keep resident (`PRESENT`) and swapped-out (`SWAPPED`)
+    /// pages, dropping pages that were never faulted or discarded via `MADV_DONTNEED`.
+    Anonymous,
+    /// `MAP_PRIVATE` file-backed mappings (snapshot restore): additionally drop present file
+    /// pages (`PRESENT | FILE`), whose contents match the backing file.
+    PrivateFile,
+}
+
+impl PagemapFilter {
+    fn for_region(region: &GuestRegionMmapExt) -> Self {
+        if (region.flags() & libc::MAP_TYPE) != libc::MAP_PRIVATE {
+            return Self::Skip;
+        }
+        if region.file_offset().is_some() {
+            Self::PrivateFile
+        } else {
+            Self::Anonymous
+        }
+    }
+
+    fn keep_page(self, entry: u64) -> bool {
+        match self {
+            Self::Skip => true,
+            Self::Anonymous => (entry & (PAGEMAP_PRESENT | PAGEMAP_SWAPPED)) != 0,
+            Self::PrivateFile => {
+                (entry & PAGEMAP_SWAPPED) != 0
+                    || (entry & (PAGEMAP_PRESENT | PAGEMAP_FILE)) == PAGEMAP_PRESENT
+            }
+        }
+    }
+}
+
+/// Filters out discarded and unmodified pages from `MAP_PRIVATE` guest memory regions via
+/// `/proc/self/pagemap` without triggering page faults (unlike `mincore(2)`, which still reports
+/// host page-cache hits after `madvise(MADV_DONTNEED)`):
+/// - `MAP_PRIVATE` regions omit pages that are neither `PRESENT` nor `SWAPPED` (never faulted or
+///   discarded by virtio-balloon free page reporting).
+/// - `MAP_PRIVATE` file-backed regions additionally omit `PRESENT | FILE` (`Private_Clean`) pages
+///   matching the snapshot backing file, including `write -> MADV_DONTNEED -> read` sequences.
+///   Because balloon-discarded pages have unspecified guest contents, retaining the last committed
+///   baseline version (including across `PUT /vm/dirty-memory-ranges/clear`) remains valid until
+///   the guest writes to the page again.
+/// - `MAP_SHARED` regions and hosts without `/proc/self/pagemap` are returned unfiltered.
+///   Firecracker's sticky `AtomicBitmap` is left untouched to avoid racing with `mark_dirty`.
+fn filter_dirty_ranges_by_pagemap(
+    guest_memory: &GuestMemoryMmap,
+    dirty_ranges: DirtyMemoryRanges,
+) -> Result<DirtyMemoryRanges, VmError> {
+    if dirty_ranges.ranges.is_empty() {
+        return Ok(dirty_ranges);
+    }
+
+    let mut pagemap = match File::open("/proc/self/pagemap") {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            debug!("/proc/self/pagemap not found, skipping pagemap dirty range filtering");
+            return Ok(dirty_ranges);
+        }
+        Err(err) => return Err(VmError::Pagemap(err)),
+    };
+
+    let page_size = dirty_ranges.page_size as u64;
+    let entry_size = size_of::<u64>();
+    let ranges = &dirty_ranges.ranges;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut filtered = Vec::with_capacity(ranges.len());
+
+    // `dirty_memory_ranges()` emits ranges in `guest_memory.iter()` order with monotonically
+    // increasing `image_offset`, each contained within a single region's mmap (mmap HVAs
+    // themselves are not necessarily in GPA order).
+    let mut range_idx = 0;
+    let mut region_image_offset = 0u64;
+    for region in guest_memory.iter() {
+        let region_start = region.as_ptr() as u64;
+        let region_image_end = region_image_offset + region.len();
+
+        let start_idx = range_idx;
+        while range_idx < ranges.len() && ranges[range_idx].image_offset < region_image_end {
+            let range = &ranges[range_idx];
+            debug_assert!(range.image_offset >= region_image_offset);
+            debug_assert!(range.image_offset + range.length <= region_image_end);
+            debug_assert!(range.base_host_virt_addr >= region_start);
+            debug_assert!(range.base_host_virt_addr + range.length <= region_start + region.len());
+            range_idx += 1;
+        }
+        region_image_offset = region_image_end;
+        let region_ranges = &ranges[start_idx..range_idx];
+        if region_ranges.is_empty() {
+            continue;
+        }
+        let filter = PagemapFilter::for_region(region);
+        if filter == PagemapFilter::Skip {
+            filtered.extend_from_slice(region_ranges);
+            continue;
+        }
+
+        // Pagemap uses 8 bytes per page (e.g. 8 MiB for a 4 GiB region). Within the region,
+        // only read the span covering its dirty ranges.
+        let start_hva = region_ranges
+            .iter()
+            .map(|range| range.base_host_virt_addr)
+            .min()
+            .expect("region_ranges is non-empty");
+        let end_hva = region_ranges
+            .iter()
+            .map(|range| range.base_host_virt_addr + range.length)
+            .max()
+            .expect("region_ranges is non-empty");
+
+        let pagemap_offset = (start_hva / page_size) * (entry_size as u64);
+        let buf_len = usize::try_from(((end_hva - start_hva) / page_size) * (entry_size as u64))
+            .expect("pagemap buffer size fits in usize");
+        buf.resize(buf_len, 0);
+        pagemap
+            .seek(SeekFrom::Start(pagemap_offset))
+            .map_err(VmError::Pagemap)?;
+        pagemap.read_exact(&mut buf).map_err(VmError::Pagemap)?;
+
+        for range in region_ranges {
+            debug_assert_eq!(range.base_host_virt_addr % page_size, 0);
+            debug_assert_eq!(range.length % page_size, 0);
+
+            let total_pages = range.length / page_size;
+            let first_page = (range.base_host_virt_addr - start_hva) / page_size;
+            let start_byte = usize::try_from(first_page * (entry_size as u64))
+                .expect("pagemap buffer offset fits in usize");
+            let byte_len = usize::try_from(total_pages * (entry_size as u64))
+                .expect("pagemap slice length fits in usize");
+            let entries = &buf[start_byte..start_byte + byte_len];
+
+            let mut run_start: Option<u64> = None;
+            for (idx, raw) in entries.chunks_exact(entry_size).enumerate() {
+                let entry = u64::from_ne_bytes(raw.try_into().expect("8-byte pagemap entry"));
+                let page_idx = idx as u64;
+
+                if filter.keep_page(entry) {
+                    run_start.get_or_insert(page_idx);
+                } else if let Some(start) = run_start.take() {
+                    filtered.push(DirtyMemoryRange {
+                        base_host_virt_addr: range.base_host_virt_addr + start * page_size,
+                        image_offset: range.image_offset + start * page_size,
+                        length: (page_idx - start) * page_size,
+                    });
+                }
+            }
+
+            if let Some(start) = run_start {
+                filtered.push(DirtyMemoryRange {
+                    base_host_virt_addr: range.base_host_virt_addr + start * page_size,
+                    image_offset: range.image_offset + start * page_size,
+                    length: (total_pages - start) * page_size,
+                });
+            }
+        }
+    }
+    debug_assert_eq!(range_idx, ranges.len(), "dirty ranges outside guest memory");
+
+    Ok(DirtyMemoryRanges {
+        page_size: dirty_ranges.page_size,
+        memory_size: dirty_ranges.memory_size,
+        ranges: filtered,
+    })
 }
 
 impl DeviceRelocation for Vm {
@@ -907,5 +1099,132 @@ pub(crate) mod tests {
             .allocate_32bit_mmio_memory(1024, 1024, AllocPolicy::FirstMatch)
             .unwrap();
         assert_eq!(range + 1024, range_new);
+    }
+
+    #[test]
+    fn test_get_dirty_memory_ranges_preserve_pagemap_filtering() {
+        use vm_memory::Bytes;
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory;
+
+        let page_size = get_page_size().unwrap();
+        let gpa = |page: usize| GuestAddress((page * page_size) as u64);
+
+        // Build two non-contiguous MAP_PRIVATE file-backed regions, one MAP_PRIVATE anonymous
+        // region, and one MAP_SHARED memfd region in a single Vm to cover GPA/HVA gaps and all
+        // PagemapFilter modes through the public entry point.
+        let mut snap_file = TempFile::new().unwrap().into_file();
+        snap_file.write_all(&vec![0x5au8; 6 * page_size]).unwrap();
+        snap_file.sync_all().unwrap();
+        let snap_regions = memory::snapshot_file(
+            snap_file,
+            [(gpa(0), 4 * page_size), (gpa(16), 2 * page_size)].into_iter(),
+            true,
+        )
+        .unwrap();
+        let anon_regions = memory::anonymous(
+            [(gpa(32), 3 * page_size)].into_iter(),
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        let memfd_regions =
+            memory::memfd_backed(&[(gpa(48), 2 * page_size)], true, HugePageConfig::None).unwrap();
+
+        let (_, mut vm) = setup_vm();
+        vm.register_dram_memory_regions(
+            snap_regions
+                .into_iter()
+                .chain(anon_regions)
+                .chain(memfd_regions)
+                .collect(),
+        )
+        .unwrap();
+        vm.reset_dirty_bitmap();
+        let hvas: Vec<u64> = vm
+            .guest_memory()
+            .iter()
+            .map(|region| region.as_ptr() as u64)
+            .collect();
+
+        // Snapshot region 0 (pages 0..4): page 0 CoW write; page 1 write -> discard;
+        // page 2 write -> discard -> read (Private_Clean); page 3 untouched.
+        for p in [0, 1, 2] {
+            vm.guest_memory().write(&[0xa5], gpa(p)).unwrap();
+        }
+        vm.guest_memory()
+            .discard_range(gpa(1), 2 * page_size)
+            .unwrap();
+        let mut byte = [0u8];
+        vm.guest_memory().read(&mut byte, gpa(2)).unwrap();
+        assert_eq!(byte[0], 0x5a);
+
+        // Snapshot region 1 (GPA pages 16..18, image pages 4..6): page 16 discarded, page 17 CoW.
+        vm.guest_memory().discard_range(gpa(16), page_size).unwrap();
+        vm.guest_memory().write(&[0xa5], gpa(17)).unwrap();
+
+        // Anonymous region (GPA pages 32..35, image pages 6..9): page 32 written, page 33 written
+        // then discarded, page 34 read-faulted (shared zero page, PRESENT).
+        vm.guest_memory().write(&[0xa5], gpa(32)).unwrap();
+        vm.guest_memory().write(&[0xa5], gpa(33)).unwrap();
+        vm.guest_memory().discard_range(gpa(33), page_size).unwrap();
+        vm.guest_memory().read(&mut byte, gpa(34)).unwrap();
+        assert_eq!(byte[0], 0);
+
+        // MAP_SHARED memfd region (GPA pages 48..50, image pages 9..11): kept unfiltered.
+        vm.guest_memory().write(&[0xa5], gpa(48)).unwrap();
+        vm.guest_memory().discard_range(gpa(49), page_size).unwrap();
+
+        for (start, pages) in [(0, 4), (16, 2), (32, 3), (48, 2)] {
+            vm.guest_memory().mark_dirty(gpa(start), pages * page_size);
+        }
+
+        let ps = page_size as u64;
+        let ranges = vm.get_dirty_memory_ranges_preserve().unwrap();
+        assert_eq!(
+            ranges.ranges,
+            vec![
+                DirtyMemoryRange {
+                    base_host_virt_addr: hvas[0],
+                    image_offset: 0,
+                    length: ps,
+                },
+                DirtyMemoryRange {
+                    base_host_virt_addr: hvas[1] + ps,
+                    image_offset: 5 * ps,
+                    length: ps,
+                },
+                DirtyMemoryRange {
+                    base_host_virt_addr: hvas[2],
+                    image_offset: 6 * ps,
+                    length: ps,
+                },
+                DirtyMemoryRange {
+                    base_host_virt_addr: hvas[2] + 2 * ps,
+                    image_offset: 8 * ps,
+                    length: ps,
+                },
+                DirtyMemoryRange {
+                    base_host_virt_addr: hvas[3],
+                    image_offset: 9 * ps,
+                    length: 2 * ps,
+                },
+            ]
+        );
+
+        // Filtering itself must not fault discarded pages back into RSS (check region 1 page 0,
+        // where no read fault-around occurred).
+        let mut pagemap = File::open("/proc/self/pagemap").unwrap();
+        let mut raw = [0u8; size_of::<u64>()];
+        pagemap
+            .seek(SeekFrom::Start((hvas[1] / ps) * (size_of::<u64>() as u64)))
+            .unwrap();
+        pagemap.read_exact(&mut raw).unwrap();
+        assert_eq!(
+            u64::from_ne_bytes(raw) & (PAGEMAP_PRESENT | PAGEMAP_SWAPPED),
+            0
+        );
     }
 }

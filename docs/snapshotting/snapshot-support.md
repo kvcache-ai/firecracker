@@ -316,6 +316,17 @@ protocol:
 1. Commit the memory image, matching VM/disk state and metadata.
 1. Send CLEAR, then resume only after success.
 
+On `MAP_PRIVATE` guest memory regions, `GET /vm/dirty-memory-ranges` filters
+candidate dirty pages against `/proc/self/pagemap` without faulting pages in:
+pages that are neither present nor swapped (such as pages discarded via
+`madvise(MADV_DONTNEED)` by virtio-balloon) are omitted, and on `MAP_PRIVATE`
+file-backed snapshot mappings `Private_Clean` file pages (`PRESENT | FILE`) are
+omitted as well. If a page committed before CLEAR is later discarded by
+virtio-balloon, subsequent GET calls omit that free page (retaining the last
+committed baseline version, whose contents are unspecified while discarded)
+until the guest writes to it again. `MAP_SHARED` regions are returned
+unfiltered.
+
 Coordinate external and asynchronous memory writers throughout this window;
 pausing vCPUs and holding the VMM lock alone do not stop every writer. CLEAR
 neither prepares devices nor verifies the commit. It requires no preceding GET
