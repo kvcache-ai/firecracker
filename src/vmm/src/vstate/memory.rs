@@ -7,8 +7,10 @@
 
 use std::ffi::c_void;
 use std::fs::File;
+use std::io;
 use std::io::{Seek, SeekFrom};
-use std::ops::Deref;
+use std::ops::{Deref, Range};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 
 use bitvec::vec::BitVec;
@@ -32,6 +34,28 @@ use crate::vmm_config::machine_config::HugePageConfig;
 use crate::vstate::vm::{KvmVm, VmError};
 use crate::{DirtyBitmap, align_down, align_up, warn_unrestricted};
 
+/// A contiguous dirty memory range in the snapshot memory image layout.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirtyMemoryRange {
+    /// Base host virtual address where this dirty range currently resides.
+    pub base_host_virt_addr: u64,
+    /// Offset in the contiguous memory snapshot image.
+    pub image_offset: u64,
+    /// Length of the dirty range in bytes.
+    pub length: u64,
+}
+
+/// Dirty memory ranges for a VM, using the same contiguous layout as memory snapshots.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirtyMemoryRanges {
+    /// Page size used when interpreting dirty bits.
+    pub page_size: usize,
+    /// Total size of the contiguous memory snapshot image.
+    pub memory_size: u64,
+    /// Dirty ranges coalesced across adjacent pages within each memory slot.
+    pub ranges: Vec<DirtyMemoryRange>,
+}
+
 /// Type of GuestMemoryMmap.
 pub type GuestMemoryMmap = vm_memory::GuestRegionCollection<GuestRegionMmapExt>;
 
@@ -44,6 +68,10 @@ const HUGETLB_FLAG_MASK: libc::c_int = libc::MAP_HUGETLB | (0x3F << libc::MAP_HU
 /// Errors associated with dumping guest memory to file.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum MemoryError {
+    /// Dirty bitmap too large
+    DirtyBitmapTooLarge,
+    /// Dirty bitmap too small
+    DirtyBitmapTooSmall,
     /// Cannot dump memory: {0}
     WriteMemory(GuestMemoryError),
     /// Cannot create mmap region: {0}
@@ -56,8 +84,21 @@ pub enum MemoryError {
     MemfdSetLen(std::io::Error),
     /// Total sum of memory regions exceeds largest possible file offset
     OffsetTooLarge,
-    /// Memory region is not aligned
-    Unaligned,
+    /// Memory region at {0:#x} starts below the end of the previous one at {1:#x}
+    RegionsOutOfOrder(u64, u64),
+    /// Memory region has zero size
+    ZeroSize,
+    /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
+    GuestMemoryTooLarge(usize, usize),
+    /// Memory region has zero slots
+    ZeroSlots,
+    /// Memory region of {region_size} bytes is not evenly divisible into {slot_count} slots
+    Unaligned {
+        /// Region size in bytes.
+        region_size: u64,
+        /// Number of slots declared in the snapshot.
+        slot_count: usize,
+    },
     /// Error protecting memory slot: {0}
     Mprotect(std::io::Error),
     /// Error calling madvise: {0}
@@ -806,11 +847,13 @@ impl GuestRegionMmapExt {
         let backing_aligned_len = u64_to_usize(backing_aligned_end - backing_aligned_start);
         match (self.inner.file_offset(), self.inner.flags()) {
             _ if backing_aligned_len == 0 => (),
-            // If and only if we are resuming from a snapshot file, we have a file and it's mapped
-            // private
-            (Some(_), flags) if flags & libc::MAP_PRIVATE != 0 => {
-                self.remap_anonymous_range(backing_aligned_addr, backing_aligned_len)?
-            }
+            // Drop private COW pages without splitting the VMA. A subsequent
+            // fault reads the original snapshot page from the backing file.
+            (Some(_), flags) if flags & libc::MAP_PRIVATE != 0 => self.madvise_range(
+                backing_aligned_addr,
+                backing_aligned_len,
+                libc::MADV_DONTNEED,
+            )?,
             // MADV_REMOVE frees the backing pages of a shared file mapping and, unlike fallocate,
             // sends UFFD_EVENT_REMOVE to a registered userfaultfd.
             (Some(_), _) => {
@@ -834,73 +877,6 @@ impl GuestRegionMmapExt {
             // SAFETY: `get_slice` bounds `edge` within this region's mapping,
             // and plugged memory is writable.
             unsafe { std::ptr::write_bytes(edge.ptr_guard_mut().as_ptr(), 0, edge.len()) };
-        }
-        Ok(())
-    }
-
-    fn remap_anonymous_range(
-        &self,
-        caddr: MemoryRegionAddress,
-        len: usize,
-    ) -> Result<(), GuestMemoryError> {
-        // Mmap a new anonymous region over the present one in order to create a hole
-        // with zero pages.
-        // This workaround is (only) needed after resuming from a snapshot file because the
-        // guest memory is mmaped from file as private. In this case, MADV_DONTNEED on the
-        // file only drops any anonymous pages in range, but subsequent accesses would read
-        // whatever page is stored on the backing file. Mmapping anonymous pages ensures
-        // it's zeroed.
-        // Keep MAP_NORESERVE to match the flags the region was created with (see `create`).
-        // Without it the replacement is subject to overcommit accounting and can fail with
-        // ENOMEM, by which point MAP_FIXED has already unmapped the range.
-        // TODO: this does not re-apply the region's madvise flags, so it would drop the
-        // MADV_HUGEPAGE hint on a THP + file-restore VM. That combination is unsupported
-        // today; revisit if it becomes supported.
-        //
-        // Map each intersecting slot directly to its final protection: fully unplugged
-        // slots get PROT_NONE, plugged (or mixed) slots stay PROT_READ | PROT_WRITE. This
-        // avoids mapping the whole range PROT_READ | PROT_WRITE and then reprotecting the
-        // unplugged slots.
-        let base = self.start_addr().raw_value();
-        let from = base
-            .checked_add(caddr.raw_value())
-            .expect("caddr should be within the region");
-        let to = from
-            .checked_add(len as u64)
-            .expect("range should be within the region");
-        for (slot, plugged) in self.slots_intersecting_range(GuestAddress(from), len) {
-            let slot_start = slot.guest_addr.raw_value();
-            let slot_end = slot_start
-                .checked_add(slot.slice.len() as u64)
-                .expect("slot should be within the region");
-            let start = slot_start.max(from);
-            let end = slot_end.min(to);
-            let host = self.get_host_address(MemoryRegionAddress(start - base))?;
-            let prot = if plugged {
-                libc::PROT_READ | libc::PROT_WRITE
-            } else {
-                libc::PROT_NONE
-            };
-            // SAFETY: [start, end) is clamped to this slot, so `host` and the length are
-            // within the region's existing mapping. MAP_FIXED replaces exactly that range.
-            let ret = unsafe {
-                libc::mmap(
-                    host.cast(),
-                    u64_to_usize(end - start),
-                    prot,
-                    libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
-                    -1,
-                    0,
-                )
-            };
-            // MAP_FIXED has already unmapped the old range, so a failure here cannot be
-            // recovered from.
-            if ret == libc::MAP_FAILED {
-                panic!(
-                    "discard_range: mmap failed: {:?}",
-                    std::io::Error::last_os_error()
-                );
-            }
         }
         Ok(())
     }
@@ -1147,32 +1123,13 @@ impl MemfdBacking {
 /// Creates a GuestMemoryMmap given a `file` containing the data
 /// and a `state` containing mapping information.
 pub fn snapshot_file(
-    mut file: File,
-    regions: impl Iterator<Item = (GuestAddress, usize)>,
+    file: File,
+    regions: &[(GuestAddress, usize)],
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
 ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
-    let regions: Vec<_> = regions.collect();
-    let memory_size = regions
-        .iter()
-        .try_fold(0u64, |acc, (_, size)| acc.checked_add(*size as u64))
-        .ok_or(MemoryError::OffsetTooLarge)?;
-    // Use `lseek(SEEK_END)` rather than `fstat` to determine the backing file size.
-    // For block devices (e.g. ublk, dm-snapshot) `fstat` returns `st_size = 0`,
-    // whereas `lseek(SEEK_END)` returns the actual device capacity. For regular
-    // files both yield the same value, so behaviour is preserved.
-    let file_size = file
-        .seek(SeekFrom::End(0))
-        .map_err(MemoryError::SeekError)?;
-
-    // ensure we do not mmap beyond EOF. The kernel would allow that but a SIGBUS is triggered
-    // on an attempted access to a page of the buffer that lies beyond the end of the mapped file.
-    if memory_size > file_size {
-        return Err(MemoryError::OffsetTooLarge);
-    }
-
-    create(
-        regions.into_iter(),
+    memory_regions_from_ranges_file_backed(
+        regions,
         libc::MAP_PRIVATE,
         FileOffset::new(file, 0),
         track_dirty_pages,
@@ -1243,6 +1200,12 @@ where
     /// track dirty pages.
     #[must_use]
     fn take_dirty(&self) -> DirtyBitmap;
+    /// Returns dirty ranges using the same dirty page semantics as [`Self::dump_dirty`].
+    fn dirty_memory_ranges(
+        &self,
+        dirty_bitmap: &DirtyBitmap,
+        page_size: usize,
+    ) -> Result<DirtyMemoryRanges, MemoryError>;
 
     /// Resets all the memory region bitmaps
     #[cfg(test)]
@@ -1404,14 +1367,16 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         let mut ranges = Vec::new();
         let mut image_offset = 0u64;
 
-        for (mem_slot, plugged) in self.iter().flat_map(|region| region.slots()) {
-            if plugged {
-                let kvm_bitmap = dirty_bitmap
-                    .get(&mem_slot.slot)
-                    .ok_or(MemoryError::DirtyBitmapNotFound(mem_slot.slot))?;
-                mem_slot.append_dirty_ranges(&mut ranges, kvm_bitmap, page_size, image_offset)?;
+        for (region, bitmap) in self.iter().zip(dirty_bitmap) {
+            for (index, (mem_slot, plugged)) in region.slots().enumerate() {
+                if plugged {
+                    let bits = bitmap
+                        .get(region.slot_words(index))
+                        .ok_or(MemoryError::DirtyBitmapTooSmall)?;
+                    mem_slot.append_dirty_ranges(&mut ranges, bits, page_size, image_offset)?;
+                }
+                image_offset += mem_slot.slice.len() as u64;
             }
-            image_offset += mem_slot.slice.len() as u64;
         }
 
         Ok(DirtyMemoryRanges {
@@ -2289,7 +2254,7 @@ mod tests {
 
     #[test]
     fn test_dirty_memory_ranges() {
-        let page_size = get_page_size().unwrap();
+        let page_size = crate::arch::host_page_size();
 
         // Two regions of four pages each, with a one page GPA gap between them.
         let region_1_address = GuestAddress(0);
@@ -2299,9 +2264,8 @@ mod tests {
             (region_1_address, region_size),
             (region_2_address, region_size),
         ];
-        let guest_memory = into_region_ext(
-            anonymous(mem_regions.into_iter(), true, HugePageConfig::None).unwrap(),
-        );
+        let guest_memory =
+            into_region_ext(anonymous(&mem_regions, true, HugePageConfig::None).unwrap());
 
         // Firecracker bitmap: first region page 1 is dirty.
         guest_memory
@@ -2311,9 +2275,7 @@ mod tests {
         // KVM bitmap:
         // First region pages: [dirty, clean, dirty, clean]
         // Second region pages: [clean, dirty, clean, dirty]
-        let mut kvm_dirty_bitmap: DirtyBitmap = HashMap::new();
-        kvm_dirty_bitmap.insert(0, vec![0b0101]);
-        kvm_dirty_bitmap.insert(1, vec![0b1010]);
+        let kvm_dirty_bitmap: DirtyBitmap = vec![vec![0b0101], vec![0b1010]];
 
         let dirty_ranges = guest_memory
             .dirty_memory_ranges(&kvm_dirty_bitmap, page_size)
@@ -2492,11 +2454,11 @@ mod tests {
         // Remove the first page.
         mem.discard_range(GuestAddress(0), page_size).unwrap();
 
-        // Check that the first page is zeroed.
+        // Check that the first page is restored from the backing file.
         let mut actual_page = vec![0u8; page_size];
         mem.read(actual_page.as_mut_slice(), GuestAddress(0))
             .unwrap();
-        assert_eq!(vec![0u8; page_size], actual_page);
+        assert_eq!(vec![2u8; page_size], actual_page);
         // Check that the second page still contains ones.
         mem.read(actual_page.as_mut_slice(), GuestAddress(page_size as u64))
             .unwrap();
