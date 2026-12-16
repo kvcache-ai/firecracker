@@ -548,6 +548,19 @@ def test_args_resource_limits(uvm_plain):
     check_limits(pid, NOFILE, FSIZE)
 
 
+def test_fdtable_preallocation_preserves_large_nofile(microvm_factory):
+    """Bound the initial fd table while keeping the jailer's requested limit."""
+    vm = microvm_factory.build()
+    vm.jailer.resource_limits = ["no-file=8192"]
+    vm.spawn()
+
+    pid = vm.firecracker_pid
+    assert resource.prlimit(pid, resource.RLIMIT_NOFILE) == (8192, 8192)
+    status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    fd_size = next(line for line in status.splitlines() if line.startswith("FDSize:"))
+    assert int(fd_size.split()[1]) == 4096
+
+
 def test_positive_file_size_limit(uvm_plain):
     """
     Test creating vm succeeds when memory size is under `fsize` limit.
