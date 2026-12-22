@@ -452,15 +452,11 @@ fn main_exec() -> Result<(), MainError> {
     }
 }
 
-/// Attempts to resize the processes file descriptor table to match RLIMIT_NOFILE or 2048 if no
-/// RLIMIT_NOFILE is set (this can only happen if firecracker is run outside the jailer. 2048 is
-/// the default the jailer would set).
-///
-/// We do this resizing because the kernel default is 64, with a reallocation happening whenever
-/// the table fills up. This was happening for some larger microVMs, and reallocating the
-/// fdtable while a lot of file descriptors are active (due to being eventfds/timerfds registered
-/// to epoll) incurs a penalty of 30ms-70ms on the snapshot restore path.
+/// Preallocate file descriptor slots to avoid growing the table during snapshot restore.
+/// Growing it with many eventfds and timerfds registered with epoll can add 30-70 ms to a restore.
 fn resize_fdtable() -> Result<(), ResizeFdTableError> {
+    const MAX_PREALLOCATED_FDS: libc::c_int = 4096;
+
     let mut rlimit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -471,20 +467,13 @@ fn resize_fdtable() -> Result<(), ResizeFdTableError> {
         return Err(ResizeFdTableError::GetRlimit);
     }
 
-    // If no jailer is used, there might not be an NOFILE limit set. In this case, resize
-    // the table to the default that the jailer would usually impose (2048)
-    let limit: libc::c_int = if rlimit.rlim_cur == libc::RLIM_INFINITY {
-        2048
-    } else {
-        rlimit.rlim_cur.try_into().unwrap_or(2048)
-    };
+    // A large inherited soft limit can cost several MiB per microVM. Bound the initial
+    // allocation and let Linux grow the table on demand. Limits that do not fit in an fd
+    // (including RLIM_INFINITY) fall back to the jailer default.
+    let limit = libc::c_int::try_from(rlimit.rlim_cur)
+        .unwrap_or(2048)
+        .min(MAX_PREALLOCATED_FDS);
 
-    // Resize the file descriptor table to its maximal possible size, to ensure that
-    // firecracker will not need to reallocate it later. If the file descriptor table
-    // needs to be reallocated (which by default happens once more than 64 fds exist,
-    // something that happens for reasonably complex microvms due to each device using
-    // a multitude of eventfds), this can incur a significant performance impact (it
-    // was responsible for a 30ms-70ms impact on snapshot restore times).
     if limit > 3 {
         // SAFETY: Duplicating stdin is safe
         if unsafe { libc::dup2(0, limit - 1) } < 0 {

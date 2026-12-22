@@ -8,6 +8,12 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- Limit file descriptor table preallocation at startup to 4096 slots to avoid
+  excessive kernel memory use with large `RLIMIT_NOFILE` values. The table can
+  still grow on demand up to the process limit.
+
 ## [1.15.1-patch-v3]
 
 ### Added
