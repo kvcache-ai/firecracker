@@ -1233,6 +1233,7 @@ pub(crate) mod tests {
         is_root: bool,
     ) -> BlockDeviceConfig {
         BlockDeviceConfig {
+            direct: None,
             drive_id: drive_id.to_string(),
             partuuid: None,
             is_root_device: is_root,

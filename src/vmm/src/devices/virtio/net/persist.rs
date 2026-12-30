@@ -44,6 +44,39 @@ pub struct NetState {
     pub virtio_state: VirtioDeviceState,
 }
 
+#[derive(Serialize, Deserialize)]
+struct LegacyNetConfig {
+    guest_mac: Option<MacAddr>,
+}
+/// v9/v1000 wire layout.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LegacyNetState {
+    pub id: String,
+    pub tap_if_name: String,
+    rx_rate_limiter_state: RateLimiterState,
+    tx_rate_limiter_state: RateLimiterState,
+    /// The associated MMDS network stack.
+    pub mmds_ns: Option<MmdsNetworkStackState>,
+    config_space: LegacyNetConfig,
+    pub virtio_state: VirtioDeviceState,
+}
+impl From<LegacyNetState> for NetState {
+    fn from(old: LegacyNetState) -> Self {
+        Self {
+            id: old.id,
+            tap_if_name: old.tap_if_name,
+            rx_rate_limiter_state: old.rx_rate_limiter_state,
+            tx_rate_limiter_state: old.tx_rate_limiter_state,
+            mmds_ns: old.mmds_ns,
+            virtio_state: old.virtio_state,
+            config_space: NetConfigSpaceState {
+                guest_mac: old.config_space.guest_mac,
+                mtu: None,
+            },
+        }
+    }
+}
+
 /// Auxiliary structure for creating a device when resuming from a snapshot.
 #[derive(Debug)]
 pub struct NetConstructorArgs {

@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Upgrade the AgentENV fork to Firecracker 1.19.0. Restore v9 and v1000 MMIO
+  snapshots in memory and write v1001 on the next save. See the
+  [migration notes](docs/snapshotting/versioning.md#agentenv-fork-on-firecracker-1190)
+  for transport and rollback constraints.
+
 ## [1.15.1-patch-v3]
 
 ### Added

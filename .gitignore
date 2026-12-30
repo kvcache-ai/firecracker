@@ -19,3 +19,7 @@ tags
 /resources/aarch64
 redundant_seccomp_rules_build
 test_instrumented_firecracker_build
+
+# Keep the immutable legacy snapshot regression fixture.
+!/src/vmm/testdata/snapshot-v9-x86_64.bin
+!/src/vmm/testdata/snapshot-v1000-x86_64.bin

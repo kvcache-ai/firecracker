@@ -15,6 +15,7 @@ gdb = ["gdbstub", "gdbstub_arch"]
 fuzzing = []
 
 [dependencies]
+semver = { version = "1", features = ["serde"] }
 
 acpi_tables = { path = "../acpi-tables" }
 arrayvec = { version = "0.7.6" }

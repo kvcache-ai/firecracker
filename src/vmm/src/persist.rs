@@ -10,7 +10,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crate::utils::Version;
+use semver::Version;
+
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
 
@@ -141,8 +142,10 @@ pub enum CreateSnapshotError {
     SnapshotBackingFile(&'static str, io::Error),
 }
 
+pub use crate::mem_backend::GuestRegionMapping as GuestRegionUffdMapping;
+
 /// Snapshot version
-pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
+pub const SNAPSHOT_VERSION: Version = Version::new(1001, 0, 0);
 
 /// Creates a Microvm snapshot.
 pub fn create_snapshot(
@@ -172,11 +175,10 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
-    kvm_vm.snapshot_memory_to_path(
-        &params.mem_file_path,
-        params.snapshot_type,
-        params.sync_snapshot_files,
-    )?;
+    let Some(mem_path) = &params.mem_file_path else {
+        return Ok(());
+    };
+    kvm_vm.snapshot_memory_to_path(mem_path, params.snapshot_type, params.sync_snapshot_files)?;
     // The memory file now holds all of the guest memory, so Diff snapshots can build on it
     vmm.can_create_diff_snapshots = true;
 
@@ -1030,7 +1032,7 @@ mod tests {
         let mut params = CreateSnapshotParams {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: snapshot_file.as_path().to_path_buf(),
-            mem_file_path: mem_file.as_path().to_path_buf(),
+            mem_file_path: Some(mem_file.as_path().to_path_buf()),
             sync_snapshot_files: false,
         };
         let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
@@ -1047,10 +1049,10 @@ mod tests {
 
         // A failed Full snapshot does not count
         params.snapshot_type = SnapshotType::Full;
-        params.mem_file_path = "/nonexistent/mem".into();
+        params.mem_file_path = Some("/nonexistent/mem".into());
         create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
         params.snapshot_type = SnapshotType::Diff;
-        params.mem_file_path = mem_file.as_path().to_path_buf();
+        params.mem_file_path = Some(mem_file.as_path().to_path_buf());
         assert!(diff_rejected(&mut vmm, &params));
 
         params.snapshot_type = SnapshotType::Full;
@@ -1121,43 +1123,5 @@ mod tests {
         assert!(uffd.is_some());
         assert_eq!(files.len(), 1);
         assert!(!files[0].metadata().unwrap().file_type().is_file());
-    }
-
-    #[test]
-    fn test_build_uffd_mappings() {
-        use vm_memory::GuestAddress;
-
-        let regions = memory::anonymous(
-            [
-                (GuestAddress(0), 0x10000),
-                // Model the x86 MMIO hole: snapshot offsets stay contiguous,
-                // while GPAs must retain the physical-address gap.
-                (GuestAddress(0x1_0000_0000), 0x20000),
-            ]
-                .iter()
-                .copied(),
-            false,
-            HugePageConfig::None,
-        )
-        .unwrap();
-
-        let mappings = build_uffd_mappings(regions.iter(), HugePageConfig::None);
-
-        assert_eq!(mappings.len(), 2);
-
-        // First region: offset starts at 0.
-        assert_ne!(mappings[0].base_host_virt_addr, 0);
-        assert_eq!(mappings[0].guest_phys_addr, 0);
-        assert_eq!(mappings[0].size, 0x10000);
-        assert_eq!(mappings[0].offset, 0);
-        assert_eq!(mappings[0].page_size, 4096);
-
-        // The second region's image offset is cumulative, but its GPA preserves
-        // the physical-address gap rather than treating the image as contiguous.
-        assert_ne!(mappings[1].base_host_virt_addr, 0);
-        assert_eq!(mappings[1].guest_phys_addr, 0x1_0000_0000);
-        assert_eq!(mappings[1].size, 0x20000);
-        assert_eq!(mappings[1].offset, 0x10000);
-        assert_eq!(mappings[1].page_size, 4096);
     }
 }
