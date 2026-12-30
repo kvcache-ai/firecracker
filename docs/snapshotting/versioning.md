@@ -1,5 +1,33 @@
 # Firecracker snapshot versioning
 
+## AgentENV fork on Firecracker 1.19.0
+
+This fork writes **1001.0.0**. It keeps the previous string-encoded semantic
+version in the header so the major number fits. Upstream 13.0.0 uses a
+different header and device layout.
+
+Loading an MMIO snapshot from this fork in format 9.0.0 or 1000.0.0 converts
+the state in memory. The loader checks the size limit, CRC, architecture and
+exact version. The source remains intact. The next snapshot or snapshot-editor
+save writes 1001.0.0. Keep the original state, RAM and disk artifacts together
+for rollback. An old binary cannot read 1001.0.0.
+
+The conversion keeps the device IDs, queue state, interrupt lines, memory
+layout and direct I/O setting. Legacy disks use raw images with one queue and
+512-byte sectors. The v9 reader supplies no nested vCPU state. The v1000
+reader preserves captured nested state. Host CPU and KVM compatibility
+requirements still apply.
+
+Legacy PCI snapshots are unsupported. The new PCI transport layout needs
+additional state that the old format does not carry. New 1001.0.0 snapshots
+use the current runtime's MMIO or PCI representation.
+
+Use `firecracker --describe-snapshot FILE` to inspect the source version and
+`firecracker --snapshot-version` to inspect the writer.
+
+## Upstream versioning
+
+
 This document describes how Firecracker persists microVM state into Firecracker
 snapshots. It describes the snapshot format, encoding, compatibility and
 limitations.

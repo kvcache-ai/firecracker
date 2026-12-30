@@ -11,8 +11,11 @@ use vm_memory::{
     WriteVolatile,
 };
 
+use super::{AlignedBuf, DIRECT_IO_ALIGN};
 use crate::utils::usize_to_u64;
 use crate::vstate::memory::{BitmapSlice, GuestAddress, GuestMemoryMmap};
+use std::os::unix::fs::FileExt;
+use vm_memory::Bytes;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum SyncIoError {
@@ -33,7 +36,7 @@ pub enum SyncIoError {
 #[derive(Debug)]
 pub struct SyncFileEngine {
     file: File,
-    direct: bool,
+    pub(in crate::devices::virtio::block::virtio) direct: bool,
 }
 
 // SAFETY: `File` is send and ultimately a POD.
@@ -184,6 +187,17 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
+        if self.needs_bounce_buf(addr) {
+            // Read from disk into aligned bounce buffer, then copy to guest memory.
+            let mut bounce = AlignedBuf::new(count as usize, DIRECT_IO_ALIGN)
+                .ok_or(SyncIoError::BounceBufferAlloc)?;
+            self.file
+                .read_exact_at(bounce.as_mut_slice(), offset)
+                .map_err(SyncIoError::BounceBuffer)?;
+            mem.write_slice(bounce.as_slice(), addr)
+                .map_err(SyncIoError::Transfer)?;
+            return Ok(count);
+        }
         let mut file = FileAt {
             file: &self.file,
             offset,
@@ -206,6 +220,17 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
+        if self.needs_bounce_buf(addr) {
+            // Copy guest memory into aligned bounce buffer, then write to disk.
+            let mut bounce = AlignedBuf::new(count as usize, DIRECT_IO_ALIGN)
+                .ok_or(SyncIoError::BounceBufferAlloc)?;
+            mem.read_slice(bounce.as_mut_slice(), addr)
+                .map_err(SyncIoError::Transfer)?;
+            self.file
+                .write_all_at(bounce.as_slice(), offset)
+                .map_err(SyncIoError::BounceBuffer)?;
+            return Ok(count);
+        }
         let mut file = FileAt {
             file: &self.file,
             offset,
@@ -281,7 +306,7 @@ mod tests {
         let mut file = TempFile::new().unwrap().into_file();
         file.write_all(&[0u8; 1024]).unwrap();
         file.seek(SeekFrom::Start(7)).unwrap();
-        let mut engine = SyncFileEngine::from_file(file);
+        let mut engine = SyncFileEngine::from_file(file, false);
 
         mem.write_slice(&[0xab; 100], GuestAddress(0)).unwrap();
         assert_eq!(engine.write(512, &mem, GuestAddress(0), 100).unwrap(), 100);
@@ -303,7 +328,7 @@ mod tests {
         let mem = single_region_mem(4096);
         let temp_file = TempFile::new().unwrap();
         let read_only = File::open(temp_file.as_path()).unwrap();
-        let mut engine = SyncFileEngine::from_file(temp_file.into_file());
+        let mut engine = SyncFileEngine::from_file(temp_file.into_file(), false);
 
         // An offset that does not fit in `off_t` is rejected before any syscall.
         let err = engine.read(u64::MAX, &mem, GuestAddress(0), 100);
@@ -312,7 +337,7 @@ mod tests {
         assert_eq!(os_error(err.unwrap_err()), Some(libc::EOVERFLOW));
 
         // A failed `pwrite` is reported with its errno.
-        let mut engine = SyncFileEngine::from_file(read_only);
+        let mut engine = SyncFileEngine::from_file(read_only, false);
         let err = engine.write(0, &mem, GuestAddress(0), 100);
         assert_eq!(os_error(err.unwrap_err()), Some(libc::EBADF));
     }
@@ -331,7 +356,7 @@ mod tests {
         let threads: Vec<_> = [0u8, 1]
             .into_iter()
             .map(|id| {
-                let mut engine = SyncFileEngine::from_file(file.try_clone().unwrap());
+                let mut engine = SyncFileEngine::from_file(file.try_clone().unwrap(), false);
                 std::thread::spawn(move || {
                     let mem = single_region_mem(4096);
                     let offset = u64::from(id) * REGION;

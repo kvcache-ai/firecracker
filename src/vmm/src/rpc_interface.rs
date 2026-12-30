@@ -8,8 +8,8 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::builder::{StartMicrovmError, build_and_boot_microvm};
-use super::persist::{create_snapshot, restore_from_snapshot};
-use super::resources::{ResourcesError, VmResources};
+use super::persist::{GuestRegionUffdMapping, create_snapshot, restore_from_snapshot};
+use super::resources::VmResources;
 use super::{Vmm, VmmError};
 use crate::EventManager;
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
@@ -20,8 +20,10 @@ use crate::devices::virtio::mem::VirtioMemStatus;
 use crate::logger::{LoggerConfig, info, warn, *};
 use crate::mmds::data_store::{self, Mmds, MmdsDatastoreError};
 use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
+use crate::resources::ResourcesError;
 use crate::resources::VmmConfig;
 use crate::seccomp::BpfThreadMap;
+use crate::vmm_config::HotplugDeviceConfig;
 use crate::vmm_config::balloon::{
     BalloonConfigError, BalloonDeviceConfig, BalloonStats, BalloonUpdateConfig,
     BalloonUpdateStatsConfig,
@@ -47,7 +49,11 @@ use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfi
 use crate::vmm_config::serial::SerialConfig;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
-use crate::vmm_config::{self, HotplugDeviceConfig, RateLimiterUpdate};
+use crate::vmm_config::{self, RateLimiterUpdate};
+use crate::vstate::memory::{DirtyMemoryRanges, GuestMemoryRegion};
+use crate::vstate::prefault::{PreFaultMemoryError, PreFaultMemoryRequest};
+use crate::vstate::vm::VmError;
+use vm_memory::GuestMemoryBackend;
 
 /// This enum represents the public interface of the VMM. Each action contains various
 /// bits of information (ids, paths, etc.).
@@ -1136,9 +1142,15 @@ impl RuntimeApiController {
     /// contiguous.
     fn get_guest_memory_regions(&self) -> Result<VmmData, VmmActionError> {
         let locked_vmm = self.vmm.lock().expect("Poisoned lock");
-        let guest_memory = locked_vmm.vm.guest_memory();
+        let guest_memory = locked_vmm
+            .vm
+            .as_kvm()
+            .ok_or_else(|| VmmActionError::NotSupported("Requires a KVM VM".into()))?
+            .guest_memory();
         let huge_pages = locked_vmm.machine_config.huge_pages;
-        let mappings = build_uffd_mappings(guest_memory.iter(), huge_pages);
+        let mappings =
+            crate::mem_backend::Handshake::new(guest_memory.iter().map(|r| &r.inner), huge_pages)
+                .regions;
         Ok(VmmData::GuestMemoryRegions(mappings))
     }
 
@@ -1149,7 +1161,12 @@ impl RuntimeApiController {
     /// internal bitmap before this method returns.
     fn get_dirty_memory_ranges(&self) -> Result<VmmData, VmmActionError> {
         let locked_vmm = self.vmm.lock().expect("Poisoned lock");
-        let ranges = locked_vmm.vm.get_dirty_memory_ranges_preserve()?;
+        locked_vmm.device_manager.commit_dirty();
+        let ranges = locked_vmm
+            .vm
+            .as_kvm()
+            .ok_or_else(|| VmmActionError::NotSupported("Requires a KVM VM".into()))?
+            .get_dirty_memory_ranges_preserve()?;
         Ok(VmmData::DirtyMemoryRanges(ranges))
     }
 
@@ -1166,20 +1183,24 @@ impl RuntimeApiController {
         if !locked_vmm.machine_config.track_dirty_pages {
             return Ok(VmmData::Empty);
         }
-        let memory = locked_vmm.vm.guest_memory();
+        let memory = locked_vmm
+            .vm
+            .as_kvm()
+            .ok_or_else(|| VmmActionError::NotSupported("Requires a KVM VM".into()))?
+            .guest_memory();
         if memory.iter().any(|region| region.bitmap().is_none()) {
             return Err(VmmActionError::NotSupported(
                 "Clearing dirty memory requires dirty page tracking.".to_string(),
             ));
         }
 
-        // Slot failures can leave partially cleared KVM logs. Propagate the error;
-        // the caller must treat the instance as unreliable.
-        let _ = locked_vmm.vm.get_dirty_bitmap()?;
-        memory.reset_dirty();
+        // Include used-ring writes before advancing the dirty baseline.
+        locked_vmm.device_manager.commit_dirty();
         locked_vmm
-            .device_manager
-            .mark_virtio_queue_memory_dirty(memory);
+            .vm
+            .as_kvm()
+            .ok_or_else(|| VmmActionError::NotSupported("Requires a KVM VM".into()))?
+            .take_dirty_bitmap()?;
         Ok(VmmData::Empty)
     }
 
@@ -1257,6 +1278,7 @@ impl RuntimeApiController {
 
 #[cfg(test)]
 mod tests {
+    use crate::vstate::memory::GuestMemoryExtension;
     use std::path::PathBuf;
 
     use super::*;
@@ -1478,14 +1500,12 @@ mod tests {
         check_unsupported(preboot_request(VmmAction::GetDirtyMemoryRanges));
         check_unsupported(preboot_request(VmmAction::ClearDirtyMemory));
         check_unsupported(preboot_request(VmmAction::GetGuestMemoryRegions));
-        let pre_fault_result = preboot_request(VmmAction::PreFaultMemory(
-            PreFaultMemoryRequest {
-                ranges: vec![crate::vstate::prefault::PreFaultMemoryRange {
-                    gpa: 0,
-                    size: 0x1000,
-                }],
-            },
-        ));
+        let pre_fault_result = preboot_request(VmmAction::PreFaultMemory(PreFaultMemoryRequest {
+            ranges: vec![crate::vstate::prefault::PreFaultMemoryRange {
+                gpa: 0,
+                size: 0x1000,
+            }],
+        }));
         assert!(matches!(
             pre_fault_result,
             Err(VmmActionError::PreFaultMemory(
@@ -1522,7 +1542,7 @@ mod tests {
             CreateSnapshotParams {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
                 sync_snapshot_files: true,
             },
         )));
@@ -1574,17 +1594,15 @@ mod tests {
     fn clear_dirty_memory_controller(tracking: bool, region_size: usize) -> RuntimeApiController {
         use crate::vstate::memory::{GuestAddress, anonymous};
         let mut vmm = default_vmm();
-        let (_, mut vm) = crate::vstate::vm::tests::setup_vm();
+        let mut vm = crate::vstate::vm::tests::setup_vm();
         let regions = anonymous(
-            [0, 0x20000, 0x40000]
-                .into_iter()
-                .map(|addr| (GuestAddress(addr), region_size)),
+            &[0, 0x20000, 0x40000].map(|addr| (GuestAddress(addr), region_size)),
             tracking,
             Default::default(),
         )
         .unwrap();
         vm.register_dram_memory_regions(regions).unwrap();
-        vmm.vm = Arc::new(vm);
+        vmm.vm = crate::Vm::Kvm(Arc::new(vm));
         vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
         vmm.machine_config.track_dirty_pages = tracking;
         RuntimeApiController::new(Arc::new(Mutex::new(vmm)))
@@ -1595,7 +1613,15 @@ mod tests {
         use crate::vmm_config::instance_info::VmState;
         use crate::vstate::memory::{Bitmap, GuestAddress};
         let mut controller = clear_dirty_memory_controller(true, 0x2000);
-        let memory = controller.vmm.lock().unwrap().vm.guest_memory().clone();
+        let memory = controller
+            .vmm
+            .lock()
+            .unwrap()
+            .vm
+            .as_kvm()
+            .unwrap()
+            .guest_memory()
+            .clone();
         for state in [VmState::Running, VmState::NotStarted] {
             {
                 let mut vmm = controller.vmm.lock().unwrap();
@@ -1604,7 +1630,10 @@ mod tests {
             }
             assert!(
                 controller
-                    .handle_request(VmmAction::ClearDirtyMemory)
+                    .handle_request(
+                        VmmAction::ClearDirtyMemory,
+                        &mut EventManager::new().unwrap()
+                    )
                     .unwrap_err()
                     .to_string()
                     .contains("paused")
@@ -1625,11 +1654,18 @@ mod tests {
                 .unwrap();
             let mut registration: kvm_bindings::kvm_userspace_memory_region = (&slot).into();
             registration.memory_size = 0;
-            vmm.vm.set_user_memory_region(registration).unwrap();
+            vmm.vm
+                .as_kvm()
+                .unwrap()
+                .set_user_memory_region(registration)
+                .unwrap();
         }
         assert_eq!(
             controller
-                .handle_request(VmmAction::ClearDirtyMemory)
+                .handle_request(
+                    VmmAction::ClearDirtyMemory,
+                    &mut EventManager::new().unwrap()
+                )
                 .unwrap(),
             VmmData::Empty
         );
@@ -1645,7 +1681,10 @@ mod tests {
             .track_dirty_pages = true;
         assert!(
             controller
-                .handle_request(VmmAction::ClearDirtyMemory)
+                .handle_request(
+                    VmmAction::ClearDirtyMemory,
+                    &mut EventManager::new().unwrap()
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("tracking")
@@ -1656,19 +1695,33 @@ mod tests {
     fn test_clear_dirty_memory_repeat_preserves_bytes() {
         use crate::vstate::memory::{Bytes, GuestAddress};
         let mut controller = clear_dirty_memory_controller(true, 0x2000);
-        let memory = controller.vmm.lock().unwrap().vm.guest_memory().clone();
+        let memory = controller
+            .vmm
+            .lock()
+            .unwrap()
+            .vm
+            .as_kvm()
+            .unwrap()
+            .guest_memory()
+            .clone();
         memory
             .write_slice(&[0x5a; 0x1000], GuestAddress(0))
             .unwrap();
         for _ in 0..2 {
             assert_eq!(
                 controller
-                    .handle_request(VmmAction::ClearDirtyMemory)
+                    .handle_request(
+                        VmmAction::ClearDirtyMemory,
+                        &mut EventManager::new().unwrap()
+                    )
                     .unwrap(),
                 VmmData::Empty
             );
             let VmmData::DirtyMemoryRanges(ranges) = controller
-                .handle_request(VmmAction::GetDirtyMemoryRanges)
+                .handle_request(
+                    VmmAction::GetDirtyMemoryRanges,
+                    &mut EventManager::new().unwrap(),
+                )
                 .unwrap()
             else {
                 panic!("expected ranges")
@@ -1685,7 +1738,10 @@ mod tests {
         }
         memory.write_slice(&[0xa5], GuestAddress(0)).unwrap();
         let VmmData::DirtyMemoryRanges(ranges) = controller
-            .handle_request(VmmAction::GetDirtyMemoryRanges)
+            .handle_request(
+                VmmAction::GetDirtyMemoryRanges,
+                &mut EventManager::new().unwrap(),
+            )
             .unwrap()
         else {
             panic!("expected ranges")
@@ -1701,19 +1757,37 @@ mod tests {
             let mut controller = clear_dirty_memory_controller(true, 0x2000);
             {
                 let vmm = controller.vmm.lock().unwrap();
-                for region in vmm.vm.guest_memory().iter() {
-                    vmm.vm.guest_memory().mark_dirty(region.start_addr(), 1);
+                for region in vmm.vm.as_kvm().unwrap().guest_memory().iter() {
+                    vmm.vm
+                        .as_kvm()
+                        .unwrap()
+                        .guest_memory()
+                        .mark_dirty(region.start_addr(), 1);
                 }
-                let region = vmm.vm.guest_memory().iter().nth(slot_index).unwrap();
+                let region = vmm
+                    .vm
+                    .as_kvm()
+                    .unwrap()
+                    .guest_memory()
+                    .iter()
+                    .nth(slot_index)
+                    .unwrap();
                 let slot = region.plugged_slots().next().unwrap();
                 let mut registration: kvm_bindings::kvm_userspace_memory_region = (&slot).into();
                 registration.memory_size = 0;
-                vmm.vm.set_user_memory_region(registration).unwrap();
+                vmm.vm
+                    .as_kvm()
+                    .unwrap()
+                    .set_user_memory_region(registration)
+                    .unwrap();
                 if unplugged {
                     region.plugged.lock().unwrap().set(0, false);
                 }
             }
-            let result = controller.handle_request(VmmAction::ClearDirtyMemory);
+            let result = controller.handle_request(
+                VmmAction::ClearDirtyMemory,
+                &mut EventManager::new().unwrap(),
+            );
             if unplugged {
                 assert_eq!(result.unwrap(), VmmData::Empty);
             } else {
@@ -1723,7 +1797,7 @@ mod tests {
                 ));
             }
             let vmm = controller.vmm.lock().unwrap();
-            for region in vmm.vm.guest_memory().iter() {
+            for region in vmm.vm.as_kvm().unwrap().guest_memory().iter() {
                 assert_eq!(region.bitmap().dirty_at(0), !unplugged);
                 assert!(!region.bitmap().dirty_at(0x1000));
             }
@@ -1731,61 +1805,34 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_dirty_memory_activated_queue_pages() {
-        use crate::devices::virtio::device::VirtioDevice;
-        use crate::devices::virtio::transport::mmio::IrqTrigger;
-        use crate::devices::virtio::transport::mmio::tests::DummyDevice;
-        use crate::vstate::memory::{Bitmap, GuestAddress};
-
-        for activated in [false, true] {
-            let mut controller = clear_dirty_memory_controller(true, 0x20000);
-            let mut vmm = controller.vmm.lock().unwrap();
-            let _ = Arc::get_mut(&mut vmm.vm).unwrap().create_vcpus(1).unwrap();
-            let vm = vmm.vm.clone();
-            let memory = vm.guest_memory().clone();
-            let mut device = DummyDevice::new();
-            for (index, queue) in device.queues_mut().iter_mut().enumerate() {
-                queue.ready = true;
-                let base = 0x1000 + index as u64 * 0x3000;
-                queue.desc_table_address = GuestAddress(base);
-                queue.avail_ring_address = GuestAddress(base + 0x1000);
-                queue.used_ring_address = GuestAddress(base + 0x2000);
-            }
-            if activated {
-                device
-                    .activate(memory.clone(), Arc::new(IrqTrigger::new()))
-                    .unwrap();
-            }
-            let device = Arc::new(Mutex::new(device));
-            vmm.device_manager
-                .mmio_devices
-                .register_virtio_test_device(
-                    &vm,
-                    memory.clone(),
-                    device,
-                    &mut crate::builder::tests::default_kernel_cmdline(),
-                    "clear-queue-test",
-                )
-                .unwrap();
-            memory.reset_dirty();
-            memory.mark_dirty(GuestAddress(0x10000), 1);
-            drop(vmm);
-            for _ in 0..2 {
-                assert_eq!(
-                    controller
-                        .handle_request(VmmAction::ClearDirtyMemory)
-                        .unwrap(),
-                    VmmData::Empty
-                );
-                let region = memory.iter().next().unwrap();
-                for page in 1..=6 {
-                    assert_eq!(region.bitmap().dirty_at(page * 0x1000), activated);
-                }
-                assert!(!region.bitmap().dirty_at(0x10000));
-            }
+    fn test_read_twice_then_clear_dirty_memory() {
+        use crate::vstate::memory::{Bytes, GuestAddress};
+        let controller = clear_dirty_memory_controller(true, 0x2000);
+        let memory = controller
+            .vmm
+            .lock()
+            .unwrap()
+            .vm
+            .as_kvm()
+            .unwrap()
+            .guest_memory()
+            .clone();
+        memory.write_obj(1u8, GuestAddress(0x1000)).unwrap();
+        for _ in 0..2 {
+            let VmmData::DirtyMemoryRanges(ranges) = controller.get_dirty_memory_ranges().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(ranges.ranges.len(), 1);
+            assert_eq!(ranges.ranges[0].image_offset, 4096);
         }
+        controller.clear_dirty_memory().unwrap();
+        let VmmData::DirtyMemoryRanges(ranges) = controller.get_dirty_memory_ranges().unwrap()
+        else {
+            panic!()
+        };
+        assert!(ranges.ranges.is_empty());
     }
-
     #[test]
     fn test_runtime_get_dirty_memory_ranges() {
         let result = runtime_request(VmmAction::GetDirtyMemoryRanges).unwrap();

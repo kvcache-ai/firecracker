@@ -24,20 +24,19 @@
 //! The snapshot format uses a version value in the form of `MAJOR.MINOR.PATCH`. The version is
 //! provided by the library clients (it is not tied to this crate).
 pub mod crc;
-#[cfg(target_arch = "x86_64")]
 mod legacy;
 mod persist;
 use std::fmt::Debug;
 use std::io::{Read, Write};
 
 use crc64::crc64;
+use semver::Version;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::persist::SNAPSHOT_VERSION;
 use crate::snapshot::crc::CRC64Writer;
 pub use crate::snapshot::persist::Persist;
-use crate::utils::Version;
 
 #[cfg(target_arch = "x86_64")]
 const SNAPSHOT_MAGIC_ID: u64 = 0x0710_1984_8664_0000u64;
@@ -53,13 +52,15 @@ const SNAPSHOT_DESERIALIZATION_BYTES_LIMIT: usize = 10_000_000;
 /// Error definitions for the Snapshot API.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum SnapshotError {
+    /// Unsupported legacy device transport. Only MMIO snapshots can be upgraded.
+    LegacyTransport,
     /// CRC64 validation failed
     Crc64,
     /// Invalid data version: {0}
     InvalidFormatVersion(Version),
     /// Magic value does not match arch: {0}
     InvalidMagic(u64),
-    /// An error occurred during bitcode serialization: {0}
+    /// An error occured during bitcode serialization: {0}
     Bitcode(#[from] bitcode::Error),
     /// IO Error: {0}
     Io(#[from] std::io::Error),
@@ -101,50 +102,53 @@ pub struct LoadedMicrovmSnapshot {
 pub fn load_microvm_snapshot<R: Read>(
     reader: &mut R,
 ) -> Result<LoadedMicrovmSnapshot, SnapshotError> {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let snapshot = Snapshot::<crate::persist::MicrovmState>::load(reader)?;
-        Ok(LoadedMicrovmSnapshot {
-            format_version: snapshot.header.version,
-            data: snapshot.data,
-        })
+    let mut buf = Vec::new();
+    reader
+        .take((SNAPSHOT_DESERIALIZATION_BYTES_LIMIT + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > SNAPSHOT_DESERIALIZATION_BYTES_LIMIT {
+        return Err(SnapshotError::SizeLimitExceeded(
+            SNAPSHOT_DESERIALIZATION_BYTES_LIMIT,
+        ));
     }
-
-    format_version_from_buf(&buf)
-}
-
-/// Returns the version of the snapshot in `buf`, the contents of a snapshot file including its
-/// trailing CRC. Not generic, so it is compiled only once.
-fn format_version_from_buf(buf: &[u8]) -> Result<Version, SnapshotError> {
-    // The last 8 bytes are the CRC, so we need to separate them for deserialization
     if buf.len() < 8 {
         return Err(SnapshotError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "File too short to contain CRC",
         )));
     }
-
-    let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
-
-    // Since bitcode requires exact type matching, we need to try deserializing
-    // as the specific snapshot type we know about. In practice, all snapshots
-    // in Firecracker use MicrovmState as the data type.
-    use crate::persist::MicrovmState;
-
-    match bitcode::deserialize::<Snapshot<MicrovmState>>(data_buf) {
-        Ok(snapshot) => Ok(snapshot.header.version),
-        Err(e) => {
-            // If deserialization fails, it could be due to:
-            // 1. The snapshot was created with bincode (older versions)
-            // 2. The MicrovmState structure has changed and is incompatible
-            // 3. The snapshot file is corrupted
-            // Since supporting bincode is out of scope, we return a descriptive error.
-            Err(SnapshotError::Bitcode(e))
-        }
+    if crc64(0, &buf) != 0 {
+        return Err(SnapshotError::Crc64);
     }
+    let data_buf = &buf[..buf.len() - 8];
+    // bitcode consumes the complete typed input. Check the header again for
+    // every successful decode, including layouts with empty vCPU vectors.
+    if let Ok(snapshot) = bitcode::deserialize::<Snapshot<crate::persist::MicrovmState>>(data_buf)
+        && snapshot.header.version == SNAPSHOT_VERSION
+    {
+        validate_microvm_header(&snapshot.header, &SNAPSHOT_VERSION)?;
+        return Ok(LoadedMicrovmSnapshot {
+            format_version: snapshot.header.version,
+            data: snapshot.data,
+        });
+    }
+    if let Ok(old) = bitcode::deserialize::<Snapshot<legacy::MicrovmStateV1000>>(data_buf)
+        && old.header.version == Version::new(1000, 0, 0)
+    {
+        validate_microvm_header(&old.header, &Version::new(1000, 0, 0))?;
+        return Ok(LoadedMicrovmSnapshot {
+            format_version: old.header.version,
+            data: old.data.try_into()?,
+        });
+    }
+    let old: Snapshot<legacy::MicrovmStateV9> = bitcode::deserialize(data_buf)?;
+    validate_microvm_header(&old.header, &Version::new(9, 0, 0))?;
+    Ok(LoadedMicrovmSnapshot {
+        format_version: old.header.version,
+        data: old.data.try_into()?,
+    })
 }
 
-#[cfg(target_arch = "x86_64")]
 fn validate_microvm_header(header: &SnapshotHdr, expected: &Version) -> Result<(), SnapshotError> {
     if header.magic != SNAPSHOT_MAGIC_ID {
         return Err(SnapshotError::InvalidMagic(header.magic));
@@ -171,7 +175,7 @@ impl<Data> Snapshot<Data> {
         Self {
             header: SnapshotHdr {
                 magic: SNAPSHOT_MAGIC_ID,
-                version: SNAPSHOT_VERSION,
+                version: SNAPSHOT_VERSION.clone(),
             },
             data,
         }
@@ -199,10 +203,12 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
             return Err(SnapshotError::InvalidMagic(snapshot.header.magic));
         }
 
-        if snapshot.header.version.major() != SNAPSHOT_VERSION.major()
-            || snapshot.header.version.minor() > SNAPSHOT_VERSION.minor()
-        {
-            return Err(SnapshotError::InvalidFormatVersion(snapshot.header.version));
+        let supported_version = snapshot.header.version.major == SNAPSHOT_VERSION.major
+            && snapshot.header.version.minor <= SNAPSHOT_VERSION.minor;
+        if !supported_version {
+            return Err(SnapshotError::InvalidFormatVersion(
+                snapshot.header.version.clone(),
+            ));
         }
 
         Ok(snapshot)
@@ -237,7 +243,7 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
         let computed_checksum = crc64(0, buf.as_slice());
         // When we read the entire file, we also read the checksum into the buffer. The CRC has the
         // property that crc(0, buf.as_slice()) == 0 iff the last 8 bytes of buf are the checksum
-        // of all the preceding bytes, and this is the property we are using here.
+        // of all the preceeding bytes, and this is the property we are using here.
         if computed_checksum != 0 {
             return Err(SnapshotError::Crc64);
         }
@@ -362,6 +368,39 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn test_v1000_preserves_nested_state() {
+        let bytes = include_bytes!("../../testdata/snapshot-v1000-x86_64.bin");
+        let loaded = load_microvm_snapshot(&mut bytes.as_slice()).unwrap();
+        assert_eq!(loaded.format_version, Version::new(1000, 0, 0));
+        assert!(loaded.data.vcpu_states[0].nested_state.is_some());
+        assert!(loaded.data.vcpu_states[1].nested_state.is_none());
+        let expected = serde_json::to_value(&loaded.data).unwrap();
+        let mut output = Vec::new();
+        Snapshot::new(loaded.data).save(&mut output).unwrap();
+        let restored = load_microvm_snapshot(&mut output.as_slice()).unwrap();
+        assert_eq!(restored.format_version, Version::new(1001, 0, 0));
+        assert_eq!(serde_json::to_value(&restored.data).unwrap(), expected);
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_legacy_header_cannot_relabel_v1000_payload() {
+        let bytes = include_bytes!("../../testdata/snapshot-v1000-x86_64.bin");
+        let mut old: Snapshot<legacy::MicrovmStateV1000> =
+            bitcode::deserialize(&bytes[..bytes.len() - 8]).unwrap();
+        for version in [
+            Version::new(9, 0, 0),
+            Version::new(1000, 1, 0),
+            SNAPSHOT_VERSION,
+        ] {
+            old.header.version = version;
+            let mut encoded = Vec::new();
+            old.save(&mut encoded).unwrap();
+            load_microvm_snapshot(&mut encoded.as_slice()).unwrap_err();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn test_microvm_v9_checked_in_fixture() {
         // Produced by the pinned old executable, never by the current serializer.
         let bytes = include_bytes!("../../testdata/snapshot-v9-x86_64.bin");
@@ -393,7 +432,7 @@ mod tests {
         let mut upgraded = Vec::new();
         Snapshot::new(loaded.data).save(&mut upgraded).unwrap();
         let restored = load_microvm_snapshot(&mut upgraded.as_slice()).unwrap();
-        assert_eq!(restored.format_version, Version::new(1000, 0, 0));
+        assert_eq!(restored.format_version, Version::new(1001, 0, 0));
         assert_eq!(serde_json::to_value(&restored.data).unwrap(), expected);
     }
 
@@ -441,7 +480,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn test_arm_v9_restore_and_current_output() {
-        let mut old = Snapshot::new(MicrovmState::default());
+        let mut old = Snapshot::new(legacy::MicrovmStateV9::default());
         old.header.version = Version::new(9, 0, 0);
         let mut bytes = Vec::new();
         old.save(&mut bytes).unwrap();
@@ -456,7 +495,7 @@ mod tests {
         let mut upgraded = Vec::new();
         Snapshot::new(loaded.data).save(&mut upgraded).unwrap();
         let restored = load_microvm_snapshot(&mut upgraded.as_slice()).unwrap();
-        assert_eq!(restored.format_version, Version::new(1000, 0, 0));
+        assert_eq!(restored.format_version, Version::new(1001, 0, 0));
         assert_eq!(serde_json::to_value(&restored.data).unwrap(), expected);
 
         // Accepting v9 must not bypass the existing integrity or architecture checks.
@@ -483,7 +522,7 @@ mod tests {
             Version::new(9, 1, 0),
             Version::new(10, 0, 0),
         ] {
-            let mut snapshot = Snapshot::new(MicrovmState::default());
+            let mut snapshot = Snapshot::new(legacy::MicrovmStateV9::default());
             snapshot.header.version = version;
             let mut bytes = Vec::new();
             snapshot.save(&mut bytes).unwrap();
@@ -511,6 +550,9 @@ mod tests {
         // Use a Vec<u8> that can grow as needed
         let mut snapshot_data = Vec::new();
         snapshot.save(&mut snapshot_data).unwrap();
+
+        // Debug: print the length to understand what's happening
+        println!("Snapshot data length: {}", snapshot_data.len());
 
         assert_eq!(
             get_format_version(&mut std::io::Cursor::new(&snapshot_data)).unwrap(),
@@ -576,29 +618,21 @@ mod tests {
     fn test_bad_version() {
         // Different major version: shouldn't work
         let mut bad_snapshot = Snapshot::new(());
-        bad_snapshot.header.version = Version::new(
-            SNAPSHOT_VERSION.major() + 1,
-            SNAPSHOT_VERSION.minor(),
-            SNAPSHOT_VERSION.patch(),
-        );
+        bad_snapshot.header.version.major = SNAPSHOT_VERSION.major + 1;
         let data = bitcode::serialize(&bad_snapshot).unwrap();
 
         assert!(matches!(
             Snapshot::<()>::load_without_crc_check(&data),
-            Err(SnapshotError::InvalidFormatVersion(v)) if v.major() == SNAPSHOT_VERSION.major() + 1
+            Err(SnapshotError::InvalidFormatVersion(v)) if v.major == SNAPSHOT_VERSION.major + 1
         ));
 
         //  minor > SNAPSHOT_VERSION.minor: shouldn't work
         let mut bad_snapshot = Snapshot::new(());
-        bad_snapshot.header.version = Version::new(
-            SNAPSHOT_VERSION.major(),
-            SNAPSHOT_VERSION.minor() + 1,
-            SNAPSHOT_VERSION.patch(),
-        );
+        bad_snapshot.header.version.minor = SNAPSHOT_VERSION.minor + 1;
         let data = bitcode::serialize(&bad_snapshot).unwrap();
         assert!(matches!(
             Snapshot::<()>::load_without_crc_check(&data),
-            Err(SnapshotError::InvalidFormatVersion(v)) if v.minor() == SNAPSHOT_VERSION.minor() + 1
+            Err(SnapshotError::InvalidFormatVersion(v)) if v.minor == SNAPSHOT_VERSION.minor + 1
         ));
 
         // But we can support minor versions smaller or equal to ours. We also support
@@ -607,36 +641,25 @@ mod tests {
         let data = bitcode::serialize(&snapshot).unwrap();
         Snapshot::<()>::load_without_crc_check(&data).unwrap();
 
-        if SNAPSHOT_VERSION.minor() != 0 {
+        if SNAPSHOT_VERSION.minor != 0 {
             let mut snapshot = Snapshot::new(());
-            snapshot.header.version = Version::new(
-                SNAPSHOT_VERSION.major(),
-                SNAPSHOT_VERSION.minor() - 1,
-                SNAPSHOT_VERSION.patch(),
-            );
-
+            snapshot.header.version.minor = SNAPSHOT_VERSION.minor - 1;
             let data = bitcode::serialize(&snapshot).unwrap();
             Snapshot::<()>::load_without_crc_check(&data).unwrap();
         }
 
         let mut snapshot = Snapshot::new(());
-        snapshot.header.version =
-            Version::new(SNAPSHOT_VERSION.major(), SNAPSHOT_VERSION.minor(), 0);
+        snapshot.header.version.patch = 0;
         let data = bitcode::serialize(&snapshot).unwrap();
         Snapshot::<()>::load_without_crc_check(&data).unwrap();
 
         let mut snapshot = Snapshot::new(());
-        snapshot.header.version = Version::new(
-            SNAPSHOT_VERSION.major(),
-            SNAPSHOT_VERSION.minor(),
-            SNAPSHOT_VERSION.patch() + 1,
-        );
+        snapshot.header.version.patch = SNAPSHOT_VERSION.patch + 1;
         let data = bitcode::serialize(&snapshot).unwrap();
         Snapshot::<()>::load_without_crc_check(&data).unwrap();
 
         let mut snapshot = Snapshot::new(());
-        snapshot.header.version =
-            Version::new(SNAPSHOT_VERSION.major(), SNAPSHOT_VERSION.minor(), 1024);
+        snapshot.header.version.patch = 1024;
         let data = bitcode::serialize(&snapshot).unwrap();
         Snapshot::<()>::load_without_crc_check(&data).unwrap();
     }

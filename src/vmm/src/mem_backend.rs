@@ -28,6 +28,9 @@ pub struct GuestRegionMapping {
     /// Base host virtual address where the guest memory contents for this
     /// region should be copied/populated.
     pub base_host_virt_addr: u64,
+    /// Physical address in the guest, including holes between regions.
+    #[serde(default)]
+    pub guest_phys_addr: u64,
     /// Region size.
     pub size: usize,
     /// Offset in the backend file/buffer where the region contents are.
@@ -71,6 +74,7 @@ impl Handshake {
             #[allow(deprecated)]
             mappings.push(GuestRegionMapping {
                 base_host_virt_addr: mem_region.as_ptr() as u64,
+                guest_phys_addr: vm_memory::GuestMemoryRegion::start_addr(&**mem_region).0,
                 size: mem_region.size(),
                 offset,
                 page_size: huge_pages.page_size(),
@@ -203,6 +207,7 @@ mod tests {
             regions[1].base_host_virt_addr,
             guest_memory[1].as_ptr() as u64
         );
+        assert_eq!(regions[1].guest_phys_addr, 0x100000);
         assert_eq!(regions[1].size, 0x10000);
         assert_eq!(regions[1].offset, 0x20000);
     }
@@ -213,6 +218,7 @@ mod tests {
         let handshake = Handshake {
             regions: vec![
                 GuestRegionMapping {
+                    guest_phys_addr: 0,
                     base_host_virt_addr: 0,
                     size: 0x100000,
                     offset: 0,
@@ -220,6 +226,7 @@ mod tests {
                     page_size_kib: HugePageConfig::None.page_size(),
                 },
                 GuestRegionMapping {
+                    guest_phys_addr: 0,
                     base_host_virt_addr: 0x100000,
                     size: 0x200000,
                     offset: 0,

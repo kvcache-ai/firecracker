@@ -20,7 +20,7 @@ not included. The isolated BusyBox guest had no credentials; MMDS is absent.
 The embedded file keeps the original CPU and virtio state, generated MAC/IP and
 isolated backing paths. The regression test reads bytes without opening those
 paths, KVM, guest memory or disks. It checks field/content invariants and full
-converted-state equality after saving and reloading v1000.0.0.
+converted-state equality after saving and reloading v1001.0.0.
 
 Run the always-enabled regression with:
 
@@ -30,3 +30,13 @@ cargo test --locked --target x86_64-unknown-linux-gnu -p vmm --lib snapshot::tes
 
 The external-fixture test remains an optional generator for separate negative
 hardware fixtures; it is not required for the embedded historical regression.
+
+## v1000 fixture
+
+The v1000 fixture uses the v9 file above as input. At fork commit
+53303ed42, load the fixture with `load_microvm_snapshot`, assign
+`Some(Default::default())` to the first vCPU's `nested_state` and save
+with `Snapshot::new(state).save(...)`. The second vCPU retains `None`.
+This tests both encodings and preservation of the nested buffer through
+a v1001 round trip. The injected buffer is synthetic and is only for
+serialization tests.

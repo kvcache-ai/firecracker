@@ -162,8 +162,10 @@ impl FileEngine {
 
     pub fn update_file_path(&mut self, file: File, direct: bool) -> Result<(), BlockIoError> {
         match self {
-            FileEngine::Async(engine) => engine.update_file(file).map_err(BlockIoError::Async)?,
-            FileEngine::Sync(engine) => engine.update_file(file),
+            FileEngine::Async(engine) => engine
+                .update_file(file, direct)
+                .map_err(BlockIoError::Async)?,
+            FileEngine::Sync(engine) => engine.update_file(file, direct),
             FileEngine::Vmdk(_) => {
                 return Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation));
             }
@@ -490,7 +492,7 @@ pub mod tests {
             .open(temp_file.as_path())
             .unwrap();
         let mut engine =
-            FileEngine::from_file(temp_file.into_file(), FileEngineType::Sync).unwrap();
+            FileEngine::from_file(temp_file.into_file(), FileEngineType::Sync, false).unwrap();
         let data = vmm_sys_util::rand::rand_alphanumerics(FILE_LEN as usize)
             .as_bytes()
             .to_vec();
@@ -542,7 +544,7 @@ pub mod tests {
 
         // A `pread` that fails outright writes nothing, so nothing is marked: on the write-only
         // handle `pread` fails with EBADF on the first call.
-        let mut engine = FileEngine::from_file(write_only, FileEngineType::Sync).unwrap();
+        let mut engine = FileEngine::from_file(write_only, FileEngineType::Sync, false).unwrap();
         let mem = create_mem();
         match engine.read(
             0,
@@ -659,7 +661,7 @@ pub mod tests {
         engine.drain(true).unwrap();
         engine.drain_and_flush(true).unwrap();
         assert!(matches!(
-            engine.update_file_path(File::open(descriptor).unwrap()),
+            engine.update_file_path(File::open(descriptor).unwrap(), false),
             Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation))
         ));
     }
